@@ -11,33 +11,27 @@ project(${TARGET_NAME})
 
 include_directories(src/include)
 
+# Delta is written against DuckDB's stable C++ API only (tools/cpp/duckdb_cpp.hpp): it includes nothing of the
+# engine. The sources of the engine-internal implementation in src/ are kept for reference while the port is in
+# progress, and are not built.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(EXTENSION_SOURCES
-    src/delta_extension.cpp
-    src/delta_functions.cpp
-    src/delta_log_types.cpp
-    src/delta_macros.cpp
-    src/delta_schema_builder.cpp
-    src/delta_table_properties.cpp
-    src/delta_utils.cpp
-    src/delta_interval.cpp
-    src/functions/delta_scan/delta_scan.cpp
-    src/functions/delta_scan/delta_multi_file_list.cpp
-    src/functions/delta_scan/delta_multi_file_reader.cpp
-    src/functions/delta_copy.cpp
-    src/functions/delta_domain_metadata.cpp
-    src/functions/delta_metadata_scan.cpp
-    src/functions/metadata_functions.cpp
-    src/functions/expression_functions.cpp
-    src/functions/util_functions.cpp
-    src/functions/delta_transaction_utils/idempotency_helpers.cpp
-    src/path_utils.cpp
-    src/storage/delta_insert.cpp
-    src/storage/delta_catalog.cpp
-    src/storage/delta_create_table.cpp
-    src/storage/delta_schema_entry.cpp
-    src/storage/delta_table_entry.cpp
-    src/storage/delta_transaction.cpp
-    src/storage/delta_transaction_manager.cpp)
+    src/v2/delta_v2_catalog.cpp
+    src/v2/delta_v2_extension.cpp
+    src/v2/delta_v2_functions.cpp
+    src/v2/delta_v2_kernel.cpp
+    src/v2/delta_v2_scan.cpp
+    src/v2/delta_v2_util.cpp
+    src/v2/delta_v2_write.cpp)
+set(DELTA_INCLUDE_DIRS ${CMAKE_CURRENT_LIST_DIR}/src/v2/include
+                       ${DUCKDB_MODULE_BASE_DIR}/tools/cpp)
+
+# A delta-kernel-rs built beforehand: its checkout, with the library under target/ and the patched header under
+# codegen/include. Empty builds the kernel from source.
+set(DELTA_KERNEL_PREBUILT_DIR
+    ""
+    CACHE PATH "A delta-kernel-rs checkout with a built delta_kernel_ffi")
 
 # Custom config TODO: figure out if we really need this?
 if(APPLE)
@@ -122,6 +116,14 @@ message(STATUS "Building for rust target: ${RUST_PLATFORM_TARGET}")
 string(STRIP "${RUST_ENV_VARS}" RUST_ENV_VARS)
 
 # Define all the relevant delta-kernel-rs paths/names
+if(NOT "${DELTA_KERNEL_PREBUILT_DIR}" STREQUAL "")
+  set(DELTA_KERNEL_LIBPATH
+      "${DELTA_KERNEL_PREBUILT_DIR}/target/${RUST_PLATFORM_TARGET}/release/${CMAKE_STATIC_LIBRARY_PREFIX}delta_kernel_ffi${CMAKE_STATIC_LIBRARY_SUFFIX}"
+  )
+  set(DELTA_KERNEL_INCLUDE_DIR "${DELTA_KERNEL_PREBUILT_DIR}/codegen/include")
+  add_custom_target(${KERNEL_NAME})
+else()
+  set(DELTA_KERNEL_INCLUDE_DIR "${CMAKE_BINARY_DIR}/codegen/include")
 set(DELTA_KERNEL_LIBNAME
     "${CMAKE_STATIC_LIBRARY_PREFIX}delta_kernel_ffi${CMAKE_STATIC_LIBRARY_SUFFIX}"
 )
@@ -187,14 +189,28 @@ ExternalProject_Add(
   LOG_MERGED_STDOUTERR ON
   LOG_OUTPUT_ON_FAILURE ON)
 
-build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
-build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
+endif()
+
+build_static_extension_capi_unstable(${TARGET_NAME} "" ${EXTENSION_SOURCES})
+target_include_directories(${EXTENSION_NAME} PRIVATE ${DELTA_INCLUDE_DIRS})
+target_link_libraries(${EXTENSION_NAME} duckdb_cpp_api)
+if(EMSCRIPTEN OR WASM_LOADABLE_EXTENSIONS)
+  build_loadable_extension_capi_unstable(
+    ${TARGET_NAME} "" ${EXTENSION_SOURCES}
+    ${DUCKDB_MODULE_BASE_DIR}/tools/cpp/duckdb_cpp.cpp)
+else()
+  build_loadable_extension_capi_unstable(${TARGET_NAME} "" ${EXTENSION_SOURCES})
+  target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_cpp_api_loadable)
+endif()
+target_compile_definitions(${LOADABLE_EXTENSION_NAME} PRIVATE DUCKDB_CPP_API_LOADABLE)
+target_include_directories(${LOADABLE_EXTENSION_NAME} PRIVATE ${DELTA_INCLUDE_DIRS})
+
+include_directories("${DELTA_KERNEL_INCLUDE_DIR}")
 
 # The generated FFI header is copied to codegen/include/ and patched at build
 # time (see scripts/ffi/{prefix,suffix}.inc; inline_msvc_compat.inc is generated
 # dynamically). TODO: when cbindgen C-linkage issue is resolved upstream, remove
 # the sed patches.
-include_directories("${CMAKE_BINARY_DIR}/codegen/include")
 
 # Hides annoying linker warnings
 set(CMAKE_OSX_DEPLOYMENT_TARGET
@@ -213,6 +229,13 @@ add_dependencies(${EXTENSION_NAME} delta_kernel)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} ${DELTA_KERNEL_LIBPATH}
                       ${PLATFORM_LIBS})
 add_dependencies(${LOADABLE_EXTENSION_NAME} delta_kernel)
+
+# The kernel's object store client links OpenSSL
+find_package(OpenSSL QUIET)
+if(OPENSSL_FOUND)
+  target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto)
+  target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 install(
   TARGETS ${EXTENSION_NAME}

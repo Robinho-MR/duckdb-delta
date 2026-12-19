@@ -389,7 +389,10 @@ void PlanDeltaWrite(ModifyPlanInput &input, const WriteTarget &target) {
 	if (!partitioned) {
 		input.SetWriteOption("PER_THREAD_OUTPUT", Value::Create(factory, true));
 	}
-	input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("duckdb-{uuidv7}")));
+	// The files of a hashed partition directory are named as the original names them
+	auto hashed_directories = partitioned && target.mapped;
+	input.SetWriteOption("FILENAME_PATTERN",
+	                     Value::Create(factory, varchar_t(hashed_directories ? "duckdb_{uuidv7}" : "duckdb-{uuidv7}")));
 	input.SetWriteOption("OVERWRITE_OR_IGNORE", Value::Create(factory, true));
 	if (target.mapped) {
 		std::vector<std::pair<std::string, Value>> field_ids;
@@ -468,6 +471,7 @@ void PlanDeltaWrite(ModifyPlanInput &input, const WriteTarget &target) {
 		}
 	}
 	if (partitioned) {
+		std::string partition_hash;
 		for (auto &partition : target.partition_columns) {
 			auto column = FindWrittenColumn(target, partition);
 			const DeltaColumn *logical = nullptr;
@@ -478,8 +482,19 @@ void PlanDeltaWrite(ModifyPlanInput &input, const WriteTarget &target) {
 			}
 			auto name = logical ? logical->WrittenName() : (column ? column->WrittenName() : partition);
 			input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t(name)));
+			// NULL and the text 'NULL' hash apart
+			auto ref = SQLIdentifier(name);
+			partition_hash += " || chr(31) || CASE WHEN " + ref + " IS NULL THEN 'N' ELSE 'V' || CAST(" + ref +
+			                  " AS VARCHAR) END";
 		}
 		input.SetWriteOption("WRITE_PARTITION_COLUMNS", Value::Create(factory, target.write_partition_columns));
+		if (hashed_directories) {
+			// Hive directories would carry the physical names, long and meaningless to a reader of the path. The log
+			// holds the partition values either way, so each partition gets `part-` and 16 hex digits of a hash of its
+			// values, and keeps that directory across writes
+			input.SetWriteOption("PARTITION_PATH",
+			                     Value::Create(factory, varchar_t("'part-' || substring(md5(''" + partition_hash + "), 1, 16)")));
+		}
 	}
 }
 
@@ -498,6 +513,11 @@ std::vector<DeltaAddedFile> CollectWrittenFiles(VirtualTableModification::SinkIn
 	std::vector<DeltaAddedFile> result;
 	for (idx_t row = 0; row < files.size(); row++) {
 		auto &file = files[row];
+		if (file.row_count == 0) {
+			// a write of no rows still leaves a file, which the table does not need
+			context.GetFileSystem().Remove(file.path);
+			continue;
+		}
 		DeltaAddedFile added;
 		added.full_path = file.path;
 		auto relative = file.path;
@@ -732,6 +752,30 @@ bool HoldsTypeId(const LogicalType &type, LogicalTypeId id) {
 	}
 }
 
+//! The collation of a VARCHAR a type holds, or empty when it holds none
+std::string FindCollation(const LogicalType &type) {
+	switch (type.GetTypeId()) {
+	case LogicalTypeId::VARCHAR:
+		return type.GetParamCount() > 0 ? type.GetParam(0).GetValue().ToText() : std::string();
+	case LogicalTypeId::STRUCT:
+		for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+			auto collation = FindCollation(type.GetStructChildType(i));
+			if (!collation.empty()) {
+				return collation;
+			}
+		}
+		return std::string();
+	case LogicalTypeId::LIST:
+		return FindCollation(type.GetListChildType());
+	case LogicalTypeId::MAP: {
+		auto collation = FindCollation(type.GetMapKeyType());
+		return collation.empty() ? FindCollation(type.GetMapValueType()) : collation;
+	}
+	default:
+		return std::string();
+	}
+}
+
 bool HoldsMapWithListKey(const LogicalType &type) {
 	switch (type.GetTypeId()) {
 	case LogicalTypeId::STRUCT:
@@ -955,6 +999,14 @@ void CreateDirectories(Context &context, const std::string &path) {
 
 void CheckCreatableColumn(const std::string &statement, const std::string &name, const LogicalType &type,
                           const std::string &hint) {
+	auto collation = FindCollation(type);
+	if (!collation.empty()) {
+		// a cast to VARCHAR keeps the collation, so there is no cast to suggest
+		throw NotImplementedException("Column collations are not supported for Delta tables: " + statement +
+		                              ", column '" + name + "' holds a VARCHAR COLLATE " + collation +
+		                              ". The collation survives casts and string functions: write the column from "
+		                              "an uncollated source");
+	}
 	auto unsupported = FindUnsupportedType(type);
 	if (unsupported) {
 		auto text = type.ToText();
@@ -1222,8 +1274,12 @@ uint64_t CreateTableTransaction::Commit(Context &context) {
 	auto committed = Unpack(ffi::create_table_txn_commit(to_commit, engine->engine));
 	auto version = ffi::committed_transaction_version(&committed);
 	ffi::free_committed_transaction(committed);
+	auto path = request.path;
+	while (path.size() > 1 && path.back() == '/') {
+		path.pop_back();
+	}
 	DeltaLog(context, LogLevel::LOG_DEBUG, "delta.CreateTable",
-	         "Created " + request.path + " at version " + std::to_string(version) + ", adding " +
+	         "Created " + path + " at version " + std::to_string(version) + ", adding " +
 	             std::to_string(added_files) + " files with data_change " + (request.data_change ? "true" : "false"));
 	return version;
 }

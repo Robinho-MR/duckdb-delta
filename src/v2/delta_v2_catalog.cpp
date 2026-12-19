@@ -143,6 +143,7 @@ public:
 	VirtualCatalogEntry *FindTable(TableFindInput &input) override;
 	void ListTables(TableListInput &input) override;
 	VirtualTableEntry &CreateTable(TableCreateInput &input) override;
+	void CheckCreateTableExists(TableCreateInput &input) override;
 	void PlanCreateTableAs(ModifyPlanInput &input) override;
 	void DropTable(VirtualTableEntry &, TableDropInput &) override {
 		throw NotImplementedException(
@@ -864,6 +865,115 @@ void DeltaSchema::ListTables(TableListInput &input) {
 	}
 }
 
+//! The delta.* keys of kernel v0.30.1 (table_properties/mod.rs), the ones duckdb-delta reads, and the protocol keys
+constexpr const char *KNOWN_PROPERTY_KEYS[] = {
+    "delta.appendOnly",
+    "delta.autoOptimize.autoCompact",
+    "delta.autoOptimize.optimizeWrite",
+    "delta.checkpointInterval",
+    "delta.checkpoint.writeStatsAsJson",
+    "delta.checkpoint.writeStatsAsStruct",
+    "delta.columnMapping.mode",
+    "delta.columnMapping.maxColumnId",
+    "delta.dataSkippingNumIndexedCols",
+    "delta.dataSkippingStatsColumns",
+    "delta.deletedFileRetentionDuration",
+    "delta.enableChangeDataFeed",
+    "delta.enableDeletionVectors",
+    "delta.enableTypeWidening",
+    "delta.enableIcebergCompatV1",
+    "delta.enableIcebergCompatV2",
+    "delta.enableIcebergCompatV3",
+    "delta.isolationLevel",
+    "delta.logRetentionDuration",
+    "delta.enableExpiredLogCleanup",
+    "delta.randomizeFilePrefixes",
+    "delta.randomPrefixLength",
+    "delta.setTransactionRetentionDuration",
+    "delta.targetFileSize",
+    "delta.tuneFileSizesForRewrites",
+    "delta.checkpointPolicy",
+    "delta.enableRowTracking",
+    "delta.rowTracking.materializedRowIdColumnName",
+    "delta.rowTracking.materializedRowCommitVersionColumnName",
+    "delta.rowTrackingSuspended",
+    "delta.parquet.format.version",
+    "delta.parquet.compression.codec",
+    "delta.enableInCommitTimestamps",
+    "delta.inCommitTimestampEnablementVersion",
+    "delta.inCommitTimestampEnablementTimestamp",
+    "delta.enableVariantShredding",
+    "delta.minReaderVersion",
+    "delta.minWriterVersion",
+};
+
+//! Kernel v0.30.1 table features (table_features/mod.rs), set as delta.feature.<name>
+constexpr const char *KNOWN_TABLE_FEATURES[] = {
+    "appendOnly",
+    "invariants",
+    "checkConstraints",
+    "changeDataFeed",
+    "generatedColumns",
+    "identityColumns",
+    "inCommitTimestamp",
+    "rowTracking",
+    "domainMetadata",
+    "icebergCompatV1",
+    "icebergCompatV2",
+    "icebergCompatV3",
+    "icebergNativeV4-preview",
+    "clustering",
+    "materializePartitionColumns",
+    "catalogManaged",
+    "catalogOwned-preview",
+    "columnMapping",
+    "deletionVectors",
+    "timestampNtz",
+    "typeWidening",
+    "typeWidening-preview",
+    "v2Checkpoint",
+    "vacuumProtocolCheck",
+    "variantType",
+    "variantType-preview",
+    "variantShredding",
+    "variantShredding-preview",
+    "adaptiveMetadata-preview",
+    "allowColumnDefaults",
+    "geospatial",
+};
+
+//! The known spelling of a delta.* key, compared case-insensitively, or empty when Delta has no such key
+std::string FindKnownPropertyKey(const std::string &key) {
+	auto lower = Lower(key);
+	for (auto known : KNOWN_PROPERTY_KEYS) {
+		if (Lower(known) == lower) {
+			return known;
+		}
+	}
+	for (auto feature : KNOWN_TABLE_FEATURES) {
+		auto known = std::string("delta.feature.") + feature;
+		if (Lower(known) == lower) {
+			return known;
+		}
+	}
+	return std::string();
+}
+
+void CheckPropertyKey(const std::string &key, const std::string &statement) {
+	if (Lower(key).rfind("delta.", 0) != 0) {
+		return;
+	}
+	auto known = FindKnownPropertyKey(key);
+	if (known == key) {
+		return;
+	}
+	if (!known.empty()) {
+		throw InvalidInputException(statement + ": Delta table property keys are case-sensitive: '" + key +
+		                            "' is spelled '" + known + "'");
+	}
+	throw InvalidInputException(statement + ": unknown Delta table property '" + key + "'");
+}
+
 struct CreateOptions {
 	std::vector<std::pair<std::string, std::string>> properties;
 };
@@ -892,6 +1002,7 @@ CreateOptions ParseCreateOptions(Context &context, const std::vector<std::pair<s
 			}
 			continue;
 		}
+		CheckPropertyKey(key, statement);
 		result.properties.emplace_back(key, value);
 	}
 	std::sort(result.properties.begin(), result.properties.end());
@@ -905,18 +1016,13 @@ void CheckCreateTable(DeltaDatabase &database, const std::string &statement) {
 	(void)statement;
 }
 
-VirtualTableEntry &DeltaSchema::CreateTable(TableCreateInput &input) {
-	auto &context = input.GetContext();
-	auto &database = GetDeltaDatabase();
-	auto &transaction = input.GetTransaction().Cast<DeltaTransaction>();
+//! The table a CREATE TABLE asks for, checked as Delta can create it: the same whether or not the table exists
+CreateTableTransaction::Request CheckedCreateRequest(Context &context, DeltaDatabase &database,
+                                                     VirtualSchemaEntry::TableCreateInput &input) {
 	auto name = std::string(input.GetName());
 	if (!database.IsTableName(name)) {
 		throw NotImplementedException("Delta CREATE TABLE must use the attached name ('" + database.database_name +
 		                              "'), found '" + name + "'");
-	}
-	if (transaction.pending_create) {
-		// the table of a CREATE TABLE ... AS, which its insert commits
-		return GetCreateEntry(context, transaction.create_target);
 	}
 	const std::string statement = "Delta CREATE TABLE";
 	CheckCreateTable(database, statement);
@@ -952,6 +1058,28 @@ VirtualTableEntry &DeltaSchema::CreateTable(TableCreateInput &input) {
 	request.partition_columns =
 	    ResolvePartitionColumns(request.columns, input.GetKeys(TableClause::PARTITIONED_BY), statement);
 	request.properties = ParseCreateOptions(context, input.GetOptions(), database.path, statement).properties;
+	return request;
+}
+
+void DeltaSchema::CheckCreateTableExists(TableCreateInput &input) {
+	// IF NOT EXISTS of a table that exists writes nothing, but still refuses what Delta could never create
+	CheckedCreateRequest(input.GetContext(), GetDeltaDatabase(), input);
+}
+
+VirtualTableEntry &DeltaSchema::CreateTable(TableCreateInput &input) {
+	auto &context = input.GetContext();
+	auto &database = GetDeltaDatabase();
+	auto &transaction = input.GetTransaction().Cast<DeltaTransaction>();
+	auto name = std::string(input.GetName());
+	if (transaction.pending_create) {
+		if (!database.IsTableName(name)) {
+			throw NotImplementedException("Delta CREATE TABLE must use the attached name ('" +
+			                              database.database_name + "'), found '" + name + "'");
+		}
+		// the table of a CREATE TABLE ... AS, which its insert commits
+		return GetCreateEntry(context, transaction.create_target);
+	}
+	auto request = CheckedCreateRequest(context, database, input);
 	request.data_change = false;
 	if (database.options.parent_commit) {
 		request.catalog_table_id = database.CatalogTableId();
@@ -1002,7 +1130,8 @@ void DeltaSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	}
 	if (DeltaTableExistsAt(context, database.path)) {
 		throw CatalogError(statement + " creates a new Delta table, but '" + database.path +
-		                   "' already holds one: choose another path");
+		                   "' already holds one: choose another path. Delta tables do not support CREATE OR "
+		                   "REPLACE TABLE");
 	}
 	auto create = std::make_unique<CreateTableTransaction>(context, std::move(request));
 	auto target = create->GetWriteTarget(database.table_name);

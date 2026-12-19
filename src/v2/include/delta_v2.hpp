@@ -271,7 +271,11 @@ struct WriteTarget {
 //! The write target of a snapshot of a table
 WriteTarget MakeWriteTarget(const DeltaTable &table, const std::string &name);
 //! Refuses an insert into a table DuckDB cannot write correctly
-void CheckInsertable(const DeltaTable &table, const std::string &name);
+//! `catalog_commits`: the table is written through the parent catalog, which may own its commits
+void CheckInsertable(const DeltaTable &table, const std::string &name, bool catalog_commits = false);
+//! A committer of the parent catalog for `table_id`: its commits after version 0 call back with `transaction`, the
+//! DeltaTransaction that commits (null for a create, whose version 0 never calls back)
+ffi::MutableCommitter *MakeCatalogCommitter(const std::string &table_id, ffi::NullableCvoid transaction);
 //! Declares the parquet write stage of an insert into the target
 void PlanDeltaWrite(ModifyPlanInput &input, const WriteTarget &target);
 //! A file an insert wrote, as its add action records it
@@ -303,6 +307,8 @@ public:
 		std::vector<std::string> partition_columns;
 		std::vector<std::pair<std::string, std::string>> properties;
 		bool data_change = false;
+		//! When set, version 0 goes through the committer of the parent catalog that owns this table id
+		std::string catalog_table_id;
 	};
 	CreateTableTransaction(Context &context, Request request);
 	~CreateTableTransaction();

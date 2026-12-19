@@ -319,8 +319,8 @@ WriteTarget MakeWriteTarget(const DeltaTable &table, const std::string &name) {
 	return target;
 }
 
-void CheckInsertable(const DeltaTable &table, const std::string &name) {
-	if (table.catalog_managed) {
+void CheckInsertable(const DeltaTable &table, const std::string &name, bool catalog_commits) {
+	if (table.catalog_managed && !catalog_commits) {
 		throw InvalidInputException(
 		    "Table at '" + table.path +
 		    "' is a catalog-managed Delta table: writing to it directly from storage would bypass the catalog that "
@@ -1059,7 +1059,19 @@ CreateTableTransaction::CreateTableTransaction(Context &context, Request request
 		builder = Unpack(ffi::create_table_txn_builder_with_table_property(
 		    builder, ToDeltaString(property.first), ToDeltaString(property.second), engine->engine));
 	}
-	transaction = Unpack(ffi::create_table_txn_builder_build(builder, engine->engine));
+	if (request.catalog_table_id.empty()) {
+		transaction = Unpack(ffi::create_table_txn_builder_build(builder, engine->engine));
+		return;
+	}
+	// A catalog-managed table's version 0 goes through the catalog's committer, as every later commit does
+	ffi::MutableCommitter *committer;
+	try {
+		committer = MakeCatalogCommitter(request.catalog_table_id, nullptr);
+	} catch (...) {
+		ffi::free_create_table_txn_builder(builder);
+		throw;
+	}
+	transaction = Unpack(ffi::create_table_txn_builder_build_with_committer(builder, engine->engine, committer));
 }
 
 CreateTableTransaction::~CreateTableTransaction() {

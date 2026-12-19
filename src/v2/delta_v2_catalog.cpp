@@ -46,6 +46,7 @@ public:
 		FreeKernelTransaction();
 	}
 
+	void PreCommit(Context &context) override;
 	void Commit(Context &context) override;
 	void Rollback(Context &context) override {
 		FreeKernelTransaction();
@@ -76,8 +77,13 @@ public:
 		}
 	}
 
+	//! Commits the kernel transaction; through the parent catalog, which `context` reaches, for a parent commit
+	void CommitKernel(Context &context);
+
 	DeltaDatabase &database;
 	int64_t start_ms;
+	//! While a parent commit runs: the context the parent catalog's commit function is called through
+	Context *committing = nullptr;
 	std::mutex lock;
 	//! The latest snapshot as the transaction first saw it
 	std::shared_ptr<DeltaTable> table;
@@ -105,7 +111,12 @@ struct AttachOptions {
 	std::optional<Value> log_tail;
 	std::optional<int64_t> max_catalog_version;
 	std::string unity_table_id;
+	//! Commits go through the parent catalog's commit function, which ratifies each staged commit
+	bool parent_commit = false;
 };
+
+//! The table function of the parent catalog that ratifies a staged commit: true, or NULL for a conflict
+constexpr const char *PARENT_COMMIT_FUNCTION = "__uc_commit_staged";
 
 class DeltaTableEntry : public VirtualTableEntry {
 public:
@@ -191,6 +202,19 @@ public:
 	//! The latest snapshot, resolved from the cached one
 	std::shared_ptr<DeltaTable> LoadLatest(Context &context);
 	std::shared_ptr<DeltaTable> LoadVersion(Context &context, uint64_t version);
+	//! The table id the parent catalog keys the commits of the table on
+	std::string CatalogTableId() const {
+		return options.unity_table_id.empty() ? path : options.unity_table_id;
+	}
+	//! Throws unless the parent catalog of a parent commit can commit: it is named, and its commit function is loaded
+	void CheckParentCommit(Context &context) const;
+	//! A table this attach just created through its parent catalog is at catalog version 0, which a catalog-managed
+	//! table cannot be read without
+	void NoteCatalogCreate() {
+		if (options.parent_commit && !options.max_catalog_version) {
+			options.max_catalog_version = 0;
+		}
+	}
 	SnapshotOptions BaseOptions(Factory &factory) const {
 		SnapshotOptions result;
 		if (options.log_tail) {
@@ -281,10 +305,7 @@ DeltaDatabase::DeltaDatabase(VirtualCatalog::AttachInput &input)
 		options.parent_catalog_schema = *value;
 	}
 	if (auto value = input.GetOption("parent_commit")) {
-		if (OptionBool(factory, *value)) {
-			throw NotImplementedException("ATTACH (TYPE delta, PARENT_COMMIT) is not supported on the stable C++ API "
-			                              "yet: commits through a parent catalog need the catalog's commit function");
-		}
+		options.parent_commit = OptionBool(factory, *value);
 	}
 	if (auto value = input.GetOption("log_tail")) {
 		if (!value->IsNull()) {
@@ -299,12 +320,40 @@ DeltaDatabase::DeltaDatabase(VirtualCatalog::AttachInput &input)
 	if (auto value = text("unity_table_id")) {
 		options.unity_table_id = *value;
 	}
+	if (options.parent_commit) {
+		CheckParentCommit(context);
+	}
 	if (read_only && !input.IsReadOnly()) {
 		input.SetReadOnly();
 	}
 	schema = std::make_unique<DeltaSchema>(*this, MAIN_SCHEMA);
 	input.SetDefaultSchema(MAIN_SCHEMA);
 	input.SetDefaultTable(MAIN_SCHEMA, table_name);
+}
+
+std::string SqlLiteral(const std::string &text) {
+	std::string result = "'";
+	for (auto c : text) {
+		result += c;
+		if (c == '\'') {
+			result += c;
+		}
+	}
+	return result + "'";
+}
+
+void DeltaDatabase::CheckParentCommit(Context &context) const {
+	if (options.parent_catalog.empty()) {
+		throw InvalidInputException(
+		    "ATTACH (TYPE delta, PARENT_COMMIT) needs the PARENT_CATALOG that commits the table");
+	}
+	auto rows = QueryInTransaction(
+	    context, "SELECT count(*) FROM duckdb_functions() WHERE function_name = " + SqlLiteral(PARENT_COMMIT_FUNCTION) +
+	                 " AND function_type IN ('table', 'table_macro')");
+	if (rows.empty() || rows[0].empty() || rows[0][0].Get<int64_t>() == 0) {
+		throw CatalogError("Parent catalog \"" + options.parent_catalog + "\" cannot commit Delta tables: no " +
+		                   PARENT_COMMIT_FUNCTION + " table function is loaded (the unity_catalog extension has it)");
+	}
 }
 
 std::shared_ptr<DeltaTable> DeltaDatabase::LoadLatest(Context &context) {
@@ -449,7 +498,19 @@ void DeltaTransaction::Append(Context &context, const std::shared_ptr<DeltaTable
 		auto builder = Unpack(ffi::new_update_table_txn_builder(
 		    table->snapshot->snapshot, ffi::KernelUpdateTableOperation::KernelUpdateTableOperationWrite,
 		    ToDeltaString(engine_info), true, table->engine->engine));
-		kernel_transaction = Unpack(ffi::update_table_txn_builder_build(builder, table->engine->engine));
+		if (database.options.parent_commit) {
+			ffi::MutableCommitter *committer;
+			try {
+				committer = MakeCatalogCommitter(database.CatalogTableId(), this);
+			} catch (...) {
+				ffi::free_update_table_txn_builder(builder);
+				throw;
+			}
+			kernel_transaction =
+			    Unpack(ffi::update_table_txn_builder_build_with_committer(builder, table->engine->engine, committer));
+		} else {
+			kernel_transaction = Unpack(ffi::update_table_txn_builder_build(builder, table->engine->engine));
+		}
 		write_table = table;
 	} else if (write_table.get() != table.get() && write_table->version != table->version) {
 		throw NotImplementedException("A Delta transaction can only write to one snapshot of a table");
@@ -461,8 +522,27 @@ void DeltaTransaction::Append(Context &context, const std::shared_ptr<DeltaTable
 	appended += files.size();
 }
 
+void DeltaTransaction::PreCommit(Context &context) {
+	// A parent commit calls the parent catalog's commit function, which needs the transaction still open
+	if (!database.options.parent_commit) {
+		return;
+	}
+	committing = &context;
+	try {
+		CommitKernel(context);
+	} catch (...) {
+		committing = nullptr;
+		throw;
+	}
+	committing = nullptr;
+}
+
 void DeltaTransaction::Commit(Context &context) {
 	pending_create.reset();
+	CommitKernel(context);
+}
+
+void DeltaTransaction::CommitKernel(Context &context) {
 	if (!kernel_transaction) {
 		return;
 	}
@@ -527,6 +607,83 @@ void DeltaTransaction::Commit(Context &context) {
 }
 
 //===--------------------------------------------------------------------===//
+// Commits through the parent catalog
+//===--------------------------------------------------------------------===//
+using CommitCallbackResult = ffi::OptionalValue<ffi::Handle<ffi::ExclusiveRustString>>;
+
+CommitCallbackResult CommitCallbackError(const std::string &message) {
+	CommitCallbackResult result;
+	auto allocated = ffi::allocate_kernel_string(ToDeltaString(message), AllocateError);
+	if (allocated.tag != ffi::ExternResult<ffi::Handle<ffi::ExclusiveRustString>>::Tag::Ok) {
+		// a message kernel cannot hold, e.g. invalid UTF-8: report the failure without it
+		allocated =
+		    ffi::allocate_kernel_string(ToDeltaString("Delta commit through the parent catalog failed"), AllocateError);
+	}
+	result.tag = CommitCallbackResult::Tag::Some;
+	result.some._0 = allocated.ok._0;
+	return result;
+}
+
+//! Kernel staged commit `request` and asks the parent catalog to ratify it, synchronously, on the committing thread
+CommitCallbackResult CatalogCommitCallback(ffi::NullableCvoid context, ffi::CommitRequest request) {
+	auto transaction = static_cast<DeltaTransaction *>(context);
+	if (!transaction || !transaction->committing) {
+		return CommitCallbackError("A Delta commit through the parent catalog has no open transaction to commit in");
+	}
+	try {
+		if (request.commit_info.tag != ffi::OptionalValue<ffi::Commit>::Tag::Some) {
+			throw InternalException("A Delta commit through the parent catalog has no commit info");
+		}
+		auto &info = request.commit_info.some._0;
+		auto &options = transaction->database.options;
+		auto schema = options.parent_catalog_schema.empty() ? std::string(MAIN_SCHEMA) : options.parent_catalog_schema;
+		// Kernel names the staged commit by its file name alone
+		auto staged_path = FromDeltaString(info.file_name);
+		if (staged_path.find('/') == std::string::npos) {
+			auto table_path = transaction->database.path;
+			if (!EndsWith(table_path, "/")) {
+				table_path += "/";
+			}
+			staged_path = table_path + "_delta_log/_staged_commits/" + staged_path;
+		}
+		auto sql = std::string("FROM ") + PARENT_COMMIT_FUNCTION +
+		           "(catalog_name := " + SqlLiteral(options.parent_catalog) + ", schema_name := " + SqlLiteral(schema) +
+		           ", table_name := " + SqlLiteral(transaction->database.table_name) +
+		           ", table_id := " + SqlLiteral(transaction->database.CatalogTableId()) +
+		           ", version := " + std::to_string(info.version) +
+		           ", staged_commit_path := " + SqlLiteral(staged_path) +
+		           ", staged_commit_size := " + std::to_string(info.file_size) +
+		           ", staged_commit_timestamp := " + std::to_string(info.timestamp) +
+		           ", file_modification_time := " + std::to_string(info.file_modification_timestamp) + ")";
+		DeltaLog(*transaction->committing, LogLevel::LOG_DEBUG, "delta.CatalogManagedCommit", sql);
+		auto rows = QueryInTransaction(*transaction->committing, sql);
+		if (rows.size() != 1 || rows[0].size() != 1 || rows[0][0].IsNull()) {
+			return CommitCallbackError("Commit conflict");
+		}
+		CommitCallbackResult ratified;
+		ratified.tag = CommitCallbackResult::Tag::None;
+		return ratified;
+	} catch (std::exception &ex) {
+		return CommitCallbackError(ex.what());
+	}
+}
+
+} // namespace
+
+ffi::MutableCommitter *MakeCatalogCommitter(const std::string &table_id, ffi::NullableCvoid transaction) {
+	auto client = ffi::get_uc_commit_client(transaction, CatalogCommitCallback);
+	// Placeholders: kernel's FFI commit client keys commits by table id alone, and calls back with it
+	const std::string ignored = "duckdb-delta-ignored";
+	auto result = ffi::get_uc_committer(client, ToDeltaString(table_id), ToDeltaString(ignored), ToDeltaString(ignored),
+	                                    ToDeltaString(ignored), AllocateError);
+	// The committer holds its own reference to the client
+	ffi::free_uc_commit_client(client);
+	return Unpack(result);
+}
+
+namespace {
+
+//===--------------------------------------------------------------------===//
 // The table
 //===--------------------------------------------------------------------===//
 class DeltaInsert : public VirtualTableModification {
@@ -573,6 +730,7 @@ public:
 			}
 			transaction.written_files.clear();
 			transaction.pending_create.reset();
+			entry.GetDeltaDatabase().NoteCatalogCreate();
 			std::lock_guard<std::mutex> guard(transaction.lock);
 			transaction.table = nullptr;
 			return;
@@ -615,7 +773,7 @@ void DeltaTableEntry::PlanModification(ModifyPlanInput &input) {
 		throw InvalidInputException("Can not append to a read only table");
 	}
 	auto name = std::string(GetName());
-	CheckInsertable(*table, name);
+	CheckInsertable(*table, name, database.options.parent_commit);
 	PlanDeltaWrite(input, MakeWriteTarget(*table, name));
 }
 
@@ -794,6 +952,9 @@ VirtualTableEntry &DeltaSchema::CreateTable(TableCreateInput &input) {
 	    ResolvePartitionColumns(request.columns, input.GetKeys(TableClause::PARTITIONED_BY), statement);
 	request.properties = ParseCreateOptions(context, input.GetOptions(), database.path, statement).properties;
 	request.data_change = false;
+	if (database.options.parent_commit) {
+		request.catalog_table_id = database.CatalogTableId();
+	}
 	if (DeltaTableExistsAt(context, database.path)) {
 		throw CatalogError("Table with name \"" + name +
 		                   "\" already exists! Delta tables cannot be replaced or "
@@ -801,6 +962,7 @@ VirtualTableEntry &DeltaSchema::CreateTable(TableCreateInput &input) {
 	}
 	CreateTableTransaction create(context, std::move(request));
 	create.Commit(context);
+	database.NoteCatalogCreate();
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		transaction.table = nullptr;
@@ -834,6 +996,9 @@ void DeltaSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	    ResolvePartitionColumns(request.columns, input.GetKeys(TableClause::PARTITIONED_BY), statement);
 	request.properties = ParseCreateOptions(context, input.GetOptions(), database.path, statement).properties;
 	request.data_change = true;
+	if (database.options.parent_commit) {
+		request.catalog_table_id = database.CatalogTableId();
+	}
 	if (DeltaTableExistsAt(context, database.path)) {
 		throw CatalogError(statement + " creates a new Delta table, but '" + database.path +
 		                   "' already holds one: choose another path");

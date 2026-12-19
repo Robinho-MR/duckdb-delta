@@ -298,6 +298,8 @@ std::vector<ffi::ExclusiveEngineData *> MakeAddFilesData(Context &context, const
                                                          const std::vector<DeltaAddedFile> &files);
 //! Whether a Delta table (a `_delta_log`) exists at the path
 bool DeltaTableExistsAt(Context &context, const std::string &path);
+//! Whether a create must refuse the path: a local `_delta_log` directory, even an empty one, or a remote log file
+bool DeltaLogExistsAt(Context &context, const std::string &path);
 //! A kernel create-table transaction, from its build to its commit
 class CreateTableTransaction {
 public:

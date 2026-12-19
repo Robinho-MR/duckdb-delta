@@ -1128,7 +1128,7 @@ void DeltaSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	if (database.options.parent_commit) {
 		request.catalog_table_id = database.CatalogTableId();
 	}
-	if (DeltaTableExistsAt(context, database.path)) {
+	if (DeltaLogExistsAt(context, database.path)) {
 		throw CatalogError(statement + " creates a new Delta table, but '" + database.path +
 		                   "' already holds one: choose another path. Delta tables do not support CREATE OR "
 		                   "REPLACE TABLE");

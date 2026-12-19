@@ -680,6 +680,17 @@ bool DeltaTableExistsAt(Context &context, const std::string &path) {
 	return !context.GetFileSystem().Glob(root + "/_delta_log/*").empty();
 }
 
+bool DeltaLogExistsAt(Context &context, const std::string &path) {
+	auto fs = context.GetFileSystem();
+	auto root = StripSlashes(ToDuckDBPath(path));
+	if (fs.IsRemote(root)) {
+		// an object store has no directories: judge by content
+		return DeltaTableExistsAt(context, path);
+	}
+	auto log = fs.Stat(root + "/_delta_log");
+	return log && log->GetType() == FileType::DIRECTORY;
+}
+
 //===--------------------------------------------------------------------===//
 // CREATE TABLE
 //===--------------------------------------------------------------------===//

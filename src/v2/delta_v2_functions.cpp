@@ -655,6 +655,110 @@ void RegisterCast(Extension &extension, Factory &factory, const LogicalType &sou
 	extension.Register(cast);
 }
 
+//! The name `+`, `-`, `add` or `subtract` is registered under, as the refusal names it
+struct ArithmeticName {
+	std::string name;
+};
+
+//! Without these overloads `ym + dt` binds to INTERVAL + INTERVAL through the implicit casts and mixes the kinds
+//! (`'1 month' - '30 days'` = 0). The exact pair wins over the casts and is refused while the call is bound; an
+//! untyped NULL operand folds the call to NULL before that, as for any function.
+void RefuseMixedArithmetic(ScalarFunction::ResolveTypesInput &input) {
+	throw BinderException("Cannot apply \"" + input.GetUserData<ArithmeticName>().name + "\" to " +
+	                      input.GetArgType(0).ToText() + " and " + input.GetArgType(1).ToText() +
+	                      ": Delta keeps year-month and day-time intervals apart. Cast to INTERVAL first to use "
+	                      "DuckDB's INTERVAL semantics");
+}
+
+void UnreachableMixedArithmetic(ScalarFunction::ExecInput &) {
+	throw InternalException("Delta interval arithmetic across kinds should have been refused at bind");
+}
+
+interval_t AddIntervals(interval_t left, interval_t right, bool subtract) {
+	interval_t result;
+	bool overflow;
+	if (subtract) {
+		overflow = __builtin_sub_overflow(left.months, right.months, &result.months) ||
+		           __builtin_sub_overflow(left.days, right.days, &result.days) ||
+		           __builtin_sub_overflow(left.micros, right.micros, &result.micros);
+	} else {
+		overflow = __builtin_add_overflow(left.months, right.months, &result.months) ||
+		           __builtin_add_overflow(left.days, right.days, &result.days) ||
+		           __builtin_add_overflow(left.micros, right.micros, &result.micros);
+	}
+	if (overflow) {
+		throw OutOfRangeException(std::string("Overflow in ") + (subtract ? "subtraction" : "addition") +
+		                          " of INTERVAL");
+	}
+	return result;
+}
+
+//! A string next to a kind (`ym - '1 month'`) takes the kind and must fit it, as in a comparison. Without this
+//! overload the string would bind to the refused pair, whose other kind it would then have to fit.
+template <bool SUBTRACT, idx_t TEXT, bool (*CONVERT)(interval_t, interval_t &, std::string &)>
+void TextArithmetic(ScalarFunction::ExecInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	auto count = input.GetRowCount();
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("INTERVAL"));
+	DataChunk parsed(factory, types);
+	auto text = parsed.GetVector(0);
+	input.GetArg(TEXT).Cast(factory, text);
+	auto kind = input.GetArg(1 - TEXT);
+	auto result = input.GetResult();
+	auto fit = [](interval_t value) {
+		interval_t converted;
+		std::string error;
+		if (!CONVERT(value, converted, error)) {
+			throw ConversionException(error);
+		}
+		return converted;
+	};
+	auto &left = TEXT == 0 ? text : kind;
+	auto &right = TEXT == 0 ? kind : text;
+	ScalarExecutor::Execute<interval_t, interval_t, interval_t>(
+	    left, right, result, count, [&](interval_t left_value, interval_t right_value) {
+		    if (TEXT == 0) {
+			    left_value = fit(left_value);
+		    } else {
+			    right_value = fit(right_value);
+		    }
+		    return AddIntervals(left_value, right_value, SUBTRACT);
+	    });
+}
+
+template <bool SUBTRACT>
+void RegisterArithmetic(Extension &extension, Factory &factory, const std::string &name, const LogicalType &year_month,
+                        const LogicalType &day_time) {
+	auto varchar = factory.ParseType("VARCHAR");
+	auto add = [&](const LogicalType &left, const LogicalType &right, const LogicalType &result,
+	               ScalarFunction::ExecCallback exec) {
+		auto function = ScalarFunction::Create(factory);
+		function.SetName(name);
+		function.WithSignature([&](FunctionSignature &signature) {
+			signature.AddParameter(left.Copy());
+			signature.AddParameter(right.Copy());
+			signature.SetReturnType(result.Copy());
+		});
+		function.SetExecCallback(exec);
+		return function;
+	};
+	for (auto kinds : {std::make_pair(&year_month, &day_time), std::make_pair(&day_time, &year_month)}) {
+		auto refused = add(*kinds.first, *kinds.second, factory.CreateType(LogicalTypeId::ANY), UnreachableMixedArithmetic);
+		refused.SetResolveTypesCallback(RefuseMixedArithmetic);
+		refused.template SetUserData<ArithmeticName>(ArithmeticName {name});
+		extension.Register(refused);
+	}
+	auto ym_left = add(year_month, varchar, year_month, TextArithmetic<SUBTRACT, 1, ToYearMonth>);
+	extension.Register(ym_left);
+	auto ym_right = add(varchar, year_month, year_month, TextArithmetic<SUBTRACT, 0, ToYearMonth>);
+	extension.Register(ym_right);
+	auto dt_left = add(day_time, varchar, day_time, TextArithmetic<SUBTRACT, 1, ToDayTime>);
+	extension.Register(dt_left);
+	auto dt_right = add(varchar, day_time, day_time, TextArithmetic<SUBTRACT, 0, ToDayTime>);
+	extension.Register(dt_right);
+}
+
 } // namespace
 
 bool IsDeltaIntervalType(const std::string &type) {
@@ -677,6 +781,13 @@ void RegisterIntervalTypes(Extension &extension, Factory &factory) {
 	RegisterCast(extension, factory, interval, day_time, IntervalCast<ToDayTime>, -1, IntervalTryCast<ToDayTime>);
 	RegisterCast(extension, factory, year_month, interval, KindToInterval, 1);
 	RegisterCast(extension, factory, day_time, interval, KindToInterval, 1);
+	// `add` and `subtract` are separate catalog entries from `+` and `-`, so each gets the overloads
+	for (auto name : {"+", "add"}) {
+		RegisterArithmetic<false>(extension, factory, name, year_month, day_time);
+	}
+	for (auto name : {"-", "subtract"}) {
+		RegisterArithmetic<true>(extension, factory, name, year_month, day_time);
+	}
 }
 
 } // namespace delta_v2

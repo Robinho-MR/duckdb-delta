@@ -123,6 +123,19 @@ std::string DeltaFilter::ToString() const {
 
 namespace {
 
+bool IsNestedType(const LogicalType &type) {
+	switch (type.GetTypeId()) {
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::UNION:
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool IsSupportedConstant(const Value &value) {
 	if (value.IsNull()) {
 		return false;
@@ -203,6 +216,10 @@ bool ConvertFilter(const Expression &expr, TableFunction::FilterPushdownInput &i
 	case ExpressionType::OPERATOR_IS_NOT_NULL:
 		result.kind =
 		    type == ExpressionType::OPERATOR_IS_NULL ? DeltaFilter::Kind::IS_NULL : DeltaFilter::Kind::IS_NOT_NULL;
+		// the kernel's predicates name leaf columns only: a struct, list or map has no statistics of its own
+		if (IsNestedType(expr.GetChild(0).GetReturnType())) {
+			return false;
+		}
 		return ResolveColumnPath(expr.GetChild(0), input, data, result.column_path);
 	case ExpressionType::COMPARE_IN: {
 		result.kind = DeltaFilter::Kind::IN;

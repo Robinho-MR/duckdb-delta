@@ -940,13 +940,14 @@ VirtualTableEntry &DeltaSchema::CreateTable(TableCreateInput &input) {
 		                     "AS, cast it in the query, e.g. ::BIGINT).");
 		request.columns.emplace_back(column_name, std::move(type));
 	}
+	// Constraints first: a primary key's columns are NOT NULL too, and the key is what was asked for
+	if (input.GetConstraintCount() > 0) {
+		throw NotImplementedException("Delta CREATE TABLE does not support constraints");
+	}
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 		if (input.IsColumnNotNull(i)) {
 			throw NotImplementedException("Delta CREATE TABLE does not support NOT NULL constraints");
 		}
-	}
-	if (input.GetConstraintCount() > 0) {
-		throw NotImplementedException("Delta CREATE TABLE does not support constraints");
 	}
 	request.partition_columns =
 	    ResolvePartitionColumns(request.columns, input.GetKeys(TableClause::PARTITIONED_BY), statement);

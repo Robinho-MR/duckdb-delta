@@ -531,6 +531,12 @@ CREATE TABLE unsupported.unsupported (i INTEGER NOT NULL);
 ----
 does not support NOT NULL
 
+# A primary key makes its column NOT NULL too: the key is what is refused
+statement error
+CREATE TABLE unsupported.unsupported (i INTEGER PRIMARY KEY);
+----
+does not support constraints
+
 # A default or a generation expression needs a writer feature we do not request, so the table would
 # be created without it: refused rather than dropped
 statement error

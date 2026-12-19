@@ -1,0 +1,123 @@
+# name: test/sql/main/parent_commit.test
+# description: a child attach with parent_commit commits through the parent catalog's __uc_commit_staged function, in the open transaction
+# group: [main]
+
+require parquet
+
+require delta
+
+require notwindows
+
+# The parent catalog and the table id are required
+statement error
+ATTACH '{TEMP_DIR}/parent_commit' AS c (TYPE delta, CHILD_CATALOG_MODE true, PARENT_COMMIT true);
+----
+needs the PARENT_CATALOG
+
+statement error
+ATTACH '{TEMP_DIR}/parent_commit' AS c (TYPE delta, CHILD_CATALOG_MODE true, PARENT_CATALOG 'parent', PARENT_COMMIT true);
+----
+<REGEX>:.*Parent catalog "parent" cannot commit Delta tables: no __uc_commit_staged table function is loaded.*
+
+# Without parent_commit the parent options are accepted and unused
+statement ok
+ATTACH '{TEMP_DIR}/parent_commit_plain' AS plain (TYPE delta, CHILD_CATALOG_MODE true, PARENT_CATALOG 'parent', PARENT_CATALOG_SCHEMA 's');
+
+statement ok
+CREATE TABLE plain.plain AS SELECT 1 AS i;
+
+query I
+FROM plain;
+----
+1
+
+# Stands in for the catalog: ratifies the version in ratify_version of table cm, with id tid, of parent.s
+statement ok
+CREATE TABLE ratify_version AS SELECT 1 AS v;
+
+statement ok
+CREATE MACRO __uc_commit_staged(catalog_name := NULL, schema_name := NULL, table_name := NULL, table_id := NULL,
+    version := NULL, staged_commit_path := NULL, staged_commit_size := NULL, staged_commit_timestamp := NULL,
+    file_modification_time := NULL) AS TABLE
+SELECT CASE WHEN catalog_name = 'parent' AND schema_name = 's' AND table_name = 'cm' AND table_id = 'tid'
+    AND version = (SELECT v FROM ratify_version) AND staged_commit_path LIKE '%_staged_commits/%.json'
+    AND staged_commit_size > 0 AND staged_commit_timestamp > 0 THEN true END AS ratified;
+
+statement ok
+ATTACH '{TEMP_DIR}/parent_commit' AS cm (TYPE delta, CHILD_CATALOG_MODE true, PARENT_CATALOG 'parent',
+    PARENT_CATALOG_SCHEMA 's', PARENT_COMMIT true, UNITY_TABLE_ID 'tid', INTERNAL_TABLE_NAME 'cm');
+
+# What a catalog requires of a table it manages: version 0 is written directly, without a callback
+statement ok
+CREATE TABLE cm.cm (i INTEGER) WITH ('delta.feature.catalogManaged' = 'supported',
+    'delta.feature.vacuumProtocolCheck' = 'supported', 'delta.feature.inCommitTimestamp' = 'supported',
+    'delta.enableInCommitTimestamps' = 'true', 'io.unitycatalog.tableId' = 'tid');
+
+query I
+SELECT count(*) FROM glob('{TEMP_DIR}/parent_commit/_delta_log/00000000000000000000.json');
+----
+1
+
+# Version 1 is staged and ratified by the parent catalog's function, before the transaction commits
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO cm.cm VALUES (1), (2);
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM glob('{TEMP_DIR}/parent_commit/_delta_log/_staged_commits/00000000000000000001.*.json');
+----
+1
+
+# Only the catalog publishes it: the log has no version 1
+query I
+SELECT count(*) FROM glob('{TEMP_DIR}/parent_commit/_delta_log/00000000000000000001.json');
+----
+0
+
+# A refused commit (NULL) is a conflict, and fails the transaction
+statement ok
+DETACH cm;
+
+statement ok
+ATTACH '{TEMP_DIR}/parent_commit' AS cm (TYPE delta, CHILD_CATALOG_MODE true, PARENT_CATALOG 'parent',
+    PARENT_CATALOG_SCHEMA 's', PARENT_COMMIT true, UNITY_TABLE_ID 'tid', INTERNAL_TABLE_NAME 'cm',
+    MAX_CATALOG_VERSION 0);
+
+statement ok
+UPDATE ratify_version SET v = 7;
+
+statement error
+INSERT INTO cm.cm VALUES (3);
+----
+Commit conflict
+
+# A table id other than the one the table is configured with is refused by kernel
+statement ok
+DETACH cm;
+
+statement ok
+ATTACH '{TEMP_DIR}/parent_commit' AS cm (TYPE delta, CHILD_CATALOG_MODE true, PARENT_CATALOG 'parent',
+    PARENT_CATALOG_SCHEMA 's', PARENT_COMMIT true, UNITY_TABLE_ID 'other', INTERNAL_TABLE_NAME 'cm',
+    MAX_CATALOG_VERSION 0);
+
+statement error
+INSERT INTO cm.cm VALUES (3);
+----
+UC table ID mismatch
+
+# Writing to the catalog-managed table directly, without the parent catalog, is refused
+statement ok
+DETACH cm;
+
+statement ok
+ATTACH '{TEMP_DIR}/parent_commit' AS direct (TYPE delta, MAX_CATALOG_VERSION 0);
+
+statement error
+INSERT INTO direct VALUES (3);
+----
+is a catalog-managed Delta table

@@ -1,0 +1,208 @@
+# name: test/sql/main/filter_pushdown_between.test
+# description: a range on one column reaches kernel's file skipping, and skips no file a row matches
+# group: [main]
+
+require parquet
+
+require delta
+
+require notwindows
+
+statement ok
+ATTACH '{TEMP_DIR}/filter_pushdown_between' AS b (TYPE delta);
+
+statement ok
+CREATE TABLE b.t (v BIGINT, s VARCHAR, ts TIMESTAMP, p BIGINT) PARTITIONED BY (p);
+
+# One file per row, so the plans show which files kernel skipped
+statement ok
+INSERT INTO b.t VALUES (1, 'a', '2024-01-01 00:00:00', 1);
+
+statement ok
+INSERT INTO b.t VALUES (10, 'k', '2024-01-10 00:00:00', 10);
+
+statement ok
+INSERT INTO b.t VALUES (20, 'u', '2024-01-20 00:00:00', 20);
+
+statement ok
+INSERT INTO b.t VALUES (NULL, NULL, NULL, NULL);
+
+query II
+EXPLAIN ANALYZE SELECT v FROM b.t WHERE v BETWEEN 5 AND 15;
+----
+analyzed_plan	<REGEX>:.*Scanning Files: 1/4.*
+
+query I
+SELECT v FROM b.t WHERE v BETWEEN 5 AND 15;
+----
+10
+
+query II
+EXPLAIN ANALYZE SELECT v FROM b.t WHERE v > 5 AND v < 15;
+----
+analyzed_plan	<REGEX>:.*Scanning Files: 1/4.*
+
+query II
+EXPLAIN ANALYZE SELECT p FROM b.t WHERE p >= 10 AND p <= 20;
+----
+analyzed_plan	<REGEX>:.*Scanning Files: 2/4.*
+
+query II
+EXPLAIN ANALYZE SELECT ts FROM b.t WHERE ts > '2024-01-05' AND ts < '2024-01-15';
+----
+analyzed_plan	<REGEX>:.*Scanning Files: 1/4.*
+
+# Exclusive bounds on the stats of a file: the rows still match the scan without pushdown
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE v > 10 AND v < 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v > 10 AND v < 20)
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v > 10 AND v < 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE v > 10 AND v < 20));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE v >= 10 AND v < 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v >= 10 AND v < 20)
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v >= 10 AND v < 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE v >= 10 AND v < 20));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE v > 10 AND v <= 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v > 10 AND v <= 20)
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v > 10 AND v <= 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE v > 10 AND v <= 20));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE v > 1 AND v < 10
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v > 1 AND v < 10)
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v > 1 AND v < 10
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE v > 1 AND v < 10));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE v BETWEEN 1 AND 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v BETWEEN 1 AND 20)
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v BETWEEN 1 AND 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE v BETWEEN 1 AND 20));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE v BETWEEN 20 AND 1
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v BETWEEN 20 AND 1)
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE v BETWEEN 20 AND 1
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE v BETWEEN 20 AND 1));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE s > 'a' AND s < 'u'
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE s > 'a' AND s < 'u')
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE s > 'a' AND s < 'u'
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE s > 'a' AND s < 'u'));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE s >= 'k' AND s <= 'u'
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE s >= 'k' AND s <= 'u')
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE s >= 'k' AND s <= 'u'
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE s >= 'k' AND s <= 'u'));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE ts > '2024-01-01' AND ts < '2024-01-20'
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE ts > '2024-01-01' AND ts < '2024-01-20')
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE ts > '2024-01-01' AND ts < '2024-01-20'
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE ts > '2024-01-01' AND ts < '2024-01-20'));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE ts >= '2024-01-10' AND ts <= '2024-01-10'
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE ts >= '2024-01-10' AND ts <= '2024-01-10')
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE ts >= '2024-01-10' AND ts <= '2024-01-10'
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE ts >= '2024-01-10' AND ts <= '2024-01-10'));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE p > 1 AND p < 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE p > 1 AND p < 20)
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE p > 1 AND p < 20
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE p > 1 AND p < 20));
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT v, s, ts, p FROM b.t WHERE p >= 1 AND p < 10
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE p >= 1 AND p < 10)
+    UNION ALL
+    (SELECT v, s, ts, p FROM delta_scan('{TEMP_DIR}/filter_pushdown_between', pushdown_filters => 'none') WHERE p >= 1 AND p < 10
+     EXCEPT ALL
+     SELECT v, s, ts, p FROM b.t WHERE p >= 1 AND p < 10));
+----
+0
+
+query I
+SELECT count(*) FROM b.t WHERE v > 10 AND v < 20;
+----
+0
+
+query I
+SELECT count(*) FROM b.t WHERE v >= 10 AND v <= 20;
+----
+2

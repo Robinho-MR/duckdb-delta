@@ -239,6 +239,30 @@ bool ConvertFilter(const Expression &expr, TableFunction::FilterPushdownInput &i
 		}
 		return !result.constants.empty();
 	}
+	case ExpressionType::COMPARE_BETWEEN: {
+		// the bounds' inclusiveness is not exposed: skipping with inclusive bounds keeps every file that can match
+		if (expr.GetChildCount() != 3) {
+			return false;
+		}
+		result.kind = DeltaFilter::Kind::AND;
+		const char *comparisons[] = {">=", "<="};
+		for (idx_t i = 0; i < 2; i++) {
+			auto bound = expr.GetChild(i + 1);
+			if (bound.GetType() != ExpressionType::VALUE_CONSTANT) {
+				return false;
+			}
+			DeltaFilter child;
+			auto value = bound.GetConstantValue();
+			if (!IsSupportedConstant(value) || !ResolveColumnPath(expr.GetChild(0), input, data, child.column_path)) {
+				return false;
+			}
+			child.kind = DeltaFilter::Kind::COMPARE;
+			child.comparison = comparisons[i];
+			child.constants.push_back(std::move(value));
+			result.children.push_back(std::move(child));
+		}
+		return true;
+	}
 	case ExpressionType::COMPARE_EQUAL:
 	case ExpressionType::COMPARE_NOTEQUAL:
 	case ExpressionType::COMPARE_LESSTHAN:

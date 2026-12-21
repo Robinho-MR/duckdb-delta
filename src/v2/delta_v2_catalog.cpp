@@ -694,8 +694,32 @@ public:
 	}
 
 	void Sink(SinkInput &input) override {
-		auto written = CollectWrittenFiles(input, target);
+		std::vector<DeltaAddedFile> written;
+		try {
+			written = CollectWrittenFiles(input, target);
+		} catch (std::exception &) {
+			// the statement fails, so nothing it wrote is committed: remove its files so far
+			auto fs = input.GetContext().GetFileSystem();
+			for (auto &file : input.GetWrittenFiles()) {
+				RemoveQuietly(fs, file.path);
+			}
+			std::lock_guard<std::mutex> guard(lock);
+			for (auto &file : files) {
+				RemoveQuietly(fs, file.full_path);
+			}
+			files.clear();
+			failed = true;
+			throw;
+		}
 		std::lock_guard<std::mutex> guard(lock);
+		if (failed) {
+			// another thread's batch failed the statement after this batch was written
+			auto fs = input.GetContext().GetFileSystem();
+			for (auto &file : written) {
+				RemoveQuietly(fs, file.full_path);
+			}
+			return;
+		}
 		for (auto &file : written) {
 			files.push_back(std::move(file));
 		}
@@ -744,10 +768,18 @@ public:
 	}
 
 private:
+	static void RemoveQuietly(const FileSystem &fs, const std::string &path) {
+		try {
+			fs.Remove(path);
+		} catch (std::exception &) {
+		}
+	}
+
 	DeltaTableEntry &entry;
 	WriteTarget target;
 	std::mutex lock;
 	std::vector<DeltaAddedFile> files;
+	bool failed = false;
 };
 
 DeltaDatabase &DeltaTableEntry::GetDeltaDatabase() {

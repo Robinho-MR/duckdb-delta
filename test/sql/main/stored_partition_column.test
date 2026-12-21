@@ -1,0 +1,73 @@
+# name: test/sql/main/stored_partition_column.test
+# description: a data file that also stores a partition column is read with the log's partition value
+# group: [main]
+
+require parquet
+
+require delta
+
+require json
+
+require notwindows
+
+statement ok
+ATTACH '{TEMP_DIR}/stored_partition_column' AS t (TYPE delta);
+
+statement ok
+CREATE TABLE t.t (i INTEGER, p INTEGER) PARTITIONED BY (p);
+
+statement ok
+INSERT INTO t.t VALUES (1, 1);
+
+statement ok
+DETACH t;
+
+query I
+SELECT count(*) FROM glob('{TEMP_DIR}/stored_partition_column/_delta_log/*.json');
+----
+2
+
+# Delta writers leave partition columns out of the data files, but some store them: this one says p = 9
+statement ok
+COPY (SELECT 2::INTEGER AS i, 9::INTEGER AS p) TO '{TEMP_DIR}/stored_partition_column/p=1/stored.parquet';
+
+# A hand-written commit that adds it to the partition p = 1
+statement ok
+COPY (
+    SELECT json_object('add', json_object('path', 'p=1/stored.parquet', 'partitionValues', json_object('p', '1'),
+                                          'size', size, 'modificationTime', 0, 'dataChange', true))::VARCHAR AS line
+    FROM read_blob('{TEMP_DIR}/stored_partition_column/p=1/stored.parquet')
+) TO '{TEMP_DIR}/stored_partition_column/_delta_log/00000000000000000002.json' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '');
+
+# The log's partitionValues win over the stored column, as in Spark and the C++ extension
+query II
+SELECT i, p FROM delta_scan('{TEMP_DIR}/stored_partition_column') ORDER BY i;
+----
+1	1
+2	1
+
+query I
+SELECT i FROM delta_scan('{TEMP_DIR}/stored_partition_column') WHERE p = 1 ORDER BY i;
+----
+1
+2
+
+query I
+SELECT count(*) FROM delta_scan('{TEMP_DIR}/stored_partition_column') WHERE p = 9;
+----
+0
+
+query II
+SELECT i, p FROM delta_scan('{TEMP_DIR}/stored_partition_column', pushdown_partition_info=false) ORDER BY i;
+----
+1	1
+2	1
+
+statement ok
+ATTACH '{TEMP_DIR}/stored_partition_column' AS t (TYPE delta);
+
+query II
+SELECT i, p FROM t.t WHERE p = 1 ORDER BY i;
+----
+1	1
+2	1

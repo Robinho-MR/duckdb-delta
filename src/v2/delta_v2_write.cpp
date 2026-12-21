@@ -235,12 +235,16 @@ std::string PartitionValueText(const DeltaColumn &column, const std::string &val
 		if (IsInfinite(value)) {
 			CheckPartitionYear(column.name, value, "timestamp", false, 0, true);
 		}
-		if (value.find("(BC)") != std::string::npos) {
-			CheckPartitionYear(column.name, value, "timestamp", true, 0, true);
+		// the value is in the session's time zone, where an instant of the year 1 may fall in 1 BC: DuckDB writes the
+		// era after the date, ParseTimestamp reads it at the end
+		auto text = value;
+		auto era = text.find(" (BC)");
+		if (era != std::string::npos) {
+			text = text.erase(era, 5) + " (BC)";
 		}
 		int64_t micros = 0;
 		bool has_offset = false;
-		if (!ParseTimestamp(value, micros, has_offset)) {
+		if (!ParseTimestamp(text, micros, has_offset)) {
 			throw InternalException("Delta partition column '" + column.name +
 			                        "': cannot read back the partition value '" + value + "'");
 		}

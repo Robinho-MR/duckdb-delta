@@ -291,6 +291,8 @@ struct DeltaAddedFile {
 	//! The absolute path the file was written to, to remove it again on rollback
 	std::string full_path;
 };
+//! Removes the files a failed write left, then each of their directories below the table's root while it is empty
+void RemoveWrittenFiles(Context &context, const std::vector<std::string> &files, const WriteTarget &target);
 //! The files of a batch of the write stage; checks NOT NULL columns
 std::vector<DeltaAddedFile> CollectWrittenFiles(VirtualTableModification::SinkInput &input, const WriteTarget &target);
 //! The same of files written otherwise, with the partition_keys MAP of each (as RETURN_STATS gives it), if any

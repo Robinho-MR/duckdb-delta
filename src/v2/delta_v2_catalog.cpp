@@ -699,25 +699,27 @@ public:
 			written = CollectWrittenFiles(input, target);
 		} catch (std::exception &) {
 			// the statement fails, so nothing it wrote is committed: remove its files so far
-			auto fs = input.GetContext().GetFileSystem();
+			std::vector<std::string> paths;
 			for (auto &file : input.GetWrittenFiles()) {
-				RemoveQuietly(fs, file.path);
+				paths.push_back(file.path);
 			}
 			std::lock_guard<std::mutex> guard(lock);
 			for (auto &file : files) {
-				RemoveQuietly(fs, file.full_path);
+				paths.push_back(file.full_path);
 			}
 			files.clear();
+			RemoveWrittenFiles(input.GetContext(), paths, target);
 			failed = true;
 			throw;
 		}
 		std::lock_guard<std::mutex> guard(lock);
 		if (failed) {
 			// another thread's batch failed the statement after this batch was written
-			auto fs = input.GetContext().GetFileSystem();
+			std::vector<std::string> paths;
 			for (auto &file : written) {
-				RemoveQuietly(fs, file.full_path);
+				paths.push_back(file.full_path);
 			}
+			RemoveWrittenFiles(input.GetContext(), paths, target);
 			return;
 		}
 		for (auto &file : written) {
@@ -746,7 +748,8 @@ public:
 					taken = DeltaTableExistsAt(context, create.request.path);
 				} catch (...) {
 				}
-				transaction.CleanUpFiles(context);
+				RemoveWrittenFiles(context, transaction.written_files, target);
+				transaction.written_files.clear();
 				if (taken) {
 					throw CatalogError("Delta CREATE TABLE AS creates a new Delta table, but '" + create.request.path +
 					                   "' already holds one, created while this statement ran: choose another path (" +
@@ -768,13 +771,6 @@ public:
 	}
 
 private:
-	static void RemoveQuietly(const FileSystem &fs, const std::string &path) {
-		try {
-			fs.Remove(path);
-		} catch (std::exception &) {
-		}
-	}
-
 	DeltaTableEntry &entry;
 	WriteTarget target;
 	std::mutex lock;

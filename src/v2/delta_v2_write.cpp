@@ -511,6 +511,32 @@ void PlanDeltaWrite(ModifyPlanInput &input, const WriteTarget &target) {
 //===--------------------------------------------------------------------===//
 // The written files
 //===--------------------------------------------------------------------===//
+void RemoveWrittenFiles(Context &context, const std::vector<std::string> &files, const WriteTarget &target) {
+	auto fs = context.GetFileSystem();
+	auto root = RootDirectory(target);
+	std::set<std::string> directories;
+	for (auto &file : files) {
+		try {
+			fs.Remove(file);
+		} catch (std::exception &) {
+		}
+		auto slash = file.find_last_of('/');
+		if (slash != std::string::npos && slash > 0) {
+			auto directory = file.substr(0, slash);
+			if (StripSlashes(directory) != root) {
+				directories.insert(directory);
+			}
+		}
+	}
+	for (auto &directory : directories) {
+		// Only while empty: a file another writer added keeps the directory
+		try {
+			fs.RemoveDirectoryIfEmpty(directory);
+		} catch (std::exception &) {
+		}
+	}
+}
+
 std::vector<DeltaAddedFile> CollectWrittenFiles(VirtualTableModification::SinkInput &input, const WriteTarget &target) {
 	auto files = input.GetWrittenFiles();
 	auto chunk = input.GetChunk();
@@ -1710,14 +1736,13 @@ void DeltaCopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
 			taken = DeltaTableExistsAt(context, create.request.path);
 		} catch (...) {
 		}
+		std::vector<std::string> added;
 		for (auto &file : FilesBelow(context, root)) {
 			if (!existing.count(file)) {
-				try {
-					context.GetFileSystem().Remove(file);
-				} catch (...) {
-				}
+				added.push_back(file);
 			}
 		}
+		RemoveWrittenFiles(context, added, target);
 		if (taken) {
 			throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG,
 			                "Delta COPY TO creates a new Delta table, but '" + data.path +

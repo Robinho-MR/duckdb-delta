@@ -1169,11 +1169,22 @@ CreateTableTransaction::~CreateTableTransaction() {
 
 WriteTarget CreateTableTransaction::GetWriteTarget(const std::string &table_name) {
 	auto mode = ColumnMappingMode::NONE;
+	bool iceberg_compat = false;
+	bool mode_given = false;
 	for (auto &property : request.properties) {
 		if (property.first == "delta.columnMapping.mode") {
 			auto value = Lower(property.second);
 			mode = value == "id" ? ColumnMappingMode::ID : value == "name" ? ColumnMappingMode::NAME : mode;
+			mode_given = true;
 		}
+		if ((property.first == "delta.enableIcebergCompatV2" || property.first == "delta.enableIcebergCompatV3") &&
+		    Lower(property.second) == "true") {
+			iceberg_compat = true;
+		}
+	}
+	if (iceberg_compat && !mode_given) {
+		// IcebergCompat needs column mapping, which the kernel then enables in name mode
+		mode = ColumnMappingMode::NAME;
 	}
 	auto write_context_for = [&](std::optional<idx_t> marked) {
 		if (request.partition_columns.empty()) {

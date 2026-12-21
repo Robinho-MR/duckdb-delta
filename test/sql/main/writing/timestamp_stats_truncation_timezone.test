@@ -60,7 +60,7 @@ statement ok
 SET TimeZone = 'America/Los_Angeles';
 
 query I
-SELECT session.stats->'minValues' = utc.stats->'minValues' AND session.stats->'maxValues' = utc.stats->'maxValues'
+SELECT (session.stats->'minValues') = (utc.stats->'minValues') AND (session.stats->'maxValues') = (utc.stats->'maxValues')
 FROM (SELECT add.stats::JSON AS stats FROM read_json('{TEMP_DIR}/timestamp_stats_tz_session/_delta_log/00000000000000000001.json') WHERE add IS NOT NULL) session,
      (SELECT add.stats::JSON AS stats FROM read_json('{TEMP_DIR}/timestamp_stats_tz_utc/_delta_log/00000000000000000001.json') WHERE add IS NOT NULL) utc;
 ----

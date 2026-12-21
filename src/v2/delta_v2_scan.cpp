@@ -565,8 +565,8 @@ struct ScanFile {
 //! A kernel scan of a snapshot with a predicate, listing its files batch by batch
 class KernelFileLister {
 public:
-	KernelFileLister(Context &context, std::shared_ptr<DeltaTable> table_p, const std::vector<DeltaFilter> &filters)
-	    : table(std::move(table_p)), factory(&context.GetFactory()) {
+	KernelFileLister(std::shared_ptr<DeltaTable> table_p, const std::vector<DeltaFilter> &filters)
+	    : table(std::move(table_p)) {
 		PredicateBuilder predicate(filters);
 		auto result = ffi::scan(table->snapshot->snapshot, table->engine->engine,
 		                        filters.empty() ? nullptr : &predicate, nullptr);
@@ -593,14 +593,16 @@ public:
 		ReleaseRowRanges(registered);
 	}
 
-	//! Lists more files; false when the scan has none left
-	bool Next(std::vector<ScanFile> &out) {
+	//! Lists more files with the calling callback's factory; false when the scan has none left
+	bool Next(Factory &callback_factory, std::vector<ScanFile> &out) {
 		if (exhausted) {
 			return false;
 		}
 		target = &out;
+		factory = &callback_factory;
 		auto result = ffi::scan_metadata_next(iterator, this, VisitData);
 		target = nullptr;
+		factory = nullptr;
 		if (!error.empty()) {
 			throw IOException(error);
 		}
@@ -742,7 +744,7 @@ private:
 	}
 
 	std::shared_ptr<DeltaTable> table;
-	Factory *factory;
+	Factory *factory = nullptr;
 	ffi::SharedScan *scan = nullptr;
 	ffi::SharedScanMetadataIterator *iterator = nullptr;
 	std::string root_path;
@@ -772,7 +774,7 @@ void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	auto &data = input.GetBindData<DeltaScanData>();
 	std::vector<DeltaFilter> none;
 	auto &filters = data.options.pushdown_filters == "none" ? none : data.filters;
-	input.SetGlobalState<ScanState>(std::make_unique<KernelFileLister>(input.GetContext(), data.table, filters));
+	input.SetGlobalState<ScanState>(std::make_unique<KernelFileLister>(data.table, filters));
 }
 
 void LogFilterPushdown(Context &context, const DeltaScanData &data, idx_t files_after) {
@@ -798,7 +800,7 @@ void ScanExec(TableFunction::ExecInput &input) {
 	while (state.next >= state.pending.size()) {
 		state.pending.clear();
 		state.next = 0;
-		if (!state.lister->Next(state.pending) && state.pending.empty()) {
+		if (!state.lister->Next(factory, state.pending) && state.pending.empty()) {
 			break;
 		}
 	}

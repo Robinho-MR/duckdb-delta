@@ -647,6 +647,12 @@ std::vector<ffi::ExclusiveEngineData *> MakeAddFilesData(Context &context, const
 	}
 	sql += ") t(path, \"partitionValues\", size, \"modificationTime\", stats)";
 	auto connection = context.ConnectInTransaction();
+	// the connection takes the session's time zone, and the kernel would render TIMESTAMPTZ bounds in it
+	auto has_time_zone =
+	    FetchAll(connection.Execute("SELECT count(*) FROM duckdb_settings() WHERE name = 'TimeZone'"));
+	if (!has_time_zone.empty() && has_time_zone[0][0].Get<int64_t>() > 0) {
+		connection.Execute("SET TimeZone = 'UTC'");
+	}
 	auto arrow = connection.Execute(sql, ArrowFormat());
 	ArrowSchema schema;
 	arrow.GetSchema(schema);

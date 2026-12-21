@@ -43,6 +43,29 @@ WHERE add IS NOT NULL;
 ----
 2024-01-06T00:00:00.123Z	2024-01-06T00:00:00.123Z
 
+# The same instant written from a UTC session has the same bounds
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+ATTACH '{TEMP_DIR}/timestamp_stats_tz_utc' AS tz_utc (TYPE delta);
+
+statement ok
+CREATE TABLE tz_utc.tz_utc (value1 TIMESTAMPTZ);
+
+statement ok
+INSERT INTO tz_utc.tz_utc VALUES ('2024-01-06 00:00:00.123999+00'::TIMESTAMPTZ);
+
+statement ok
+SET TimeZone = 'America/Los_Angeles';
+
+query I
+SELECT session.stats->'minValues' = utc.stats->'minValues' AND session.stats->'maxValues' = utc.stats->'maxValues'
+FROM (SELECT add.stats::JSON AS stats FROM read_json('{TEMP_DIR}/timestamp_stats_tz_session/_delta_log/00000000000000000001.json') WHERE add IS NOT NULL) session,
+     (SELECT add.stats::JSON AS stats FROM read_json('{TEMP_DIR}/timestamp_stats_tz_utc/_delta_log/00000000000000000001.json') WHERE add IS NOT NULL) utc;
+----
+true
+
 # -----------------------------------------------------------------------------
 # Filtering with local literals
 #

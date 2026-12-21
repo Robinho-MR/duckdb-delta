@@ -842,6 +842,8 @@ void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 		DeltaFilter filter;
 		if (ConvertFilter(input.GetFilter(i), input, data, filter)) {
 			filters.push_back(std::move(filter));
+			// the kernel skips files with it, which EXPLAIN shows as a file filter
+			input.Accept(i);
 		}
 	}
 	// the callback runs again with the filters not accepted so far: all of them, as the reader applies them

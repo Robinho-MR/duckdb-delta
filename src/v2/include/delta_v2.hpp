@@ -293,6 +293,10 @@ struct DeltaAddedFile {
 };
 //! The files of a batch of the write stage; checks NOT NULL columns
 std::vector<DeltaAddedFile> CollectWrittenFiles(VirtualTableModification::SinkInput &input, const WriteTarget &target);
+//! The same of files written otherwise, with the partition_keys MAP of each (as RETURN_STATS gives it), if any
+std::vector<DeltaAddedFile> CollectWrittenFiles(Context &context,
+                                                const std::vector<VirtualTableModification::WrittenFile> &files,
+                                                const std::vector<Value> &partition_maps, const WriteTarget &target);
 //! The add actions of the files, as kernel engine data
 std::vector<ffi::ExclusiveEngineData *> MakeAddFilesData(Context &context, const WriteTarget &target,
                                                          const std::vector<DeltaAddedFile> &files);
@@ -331,12 +335,21 @@ void CheckCreatableColumn(const std::string &statement, const std::string &name,
                           const std::string &hint);
 //! The partition columns of a new table, checked against its columns
 std::vector<std::string> ResolvePartitionColumns(const std::vector<std::pair<std::string, LogicalType>> &columns,
-                                                 const std::vector<std::string> &keys, const std::string &statement);
+                                                 const std::vector<std::string> &keys, const std::string &statement,
+                                                 const std::string &clause = "PARTITIONED BY");
 
 //===--------------------------------------------------------------------===//
 // Catalog
 //===--------------------------------------------------------------------===//
 void RegisterCatalog(Extension &extension, Factory &factory);
+//! COPY ... TO ... (FORMAT delta): creates a new Delta table at the path
+void RegisterCopyFunction(Extension &extension, Factory &factory);
+//! The known spelling of a delta.* table property key, compared case-insensitively, or empty
+std::string FindDeltaPropertyKey(const std::string &key);
+//! Refuses a delta.* key that is misspelled or unknown
+void CheckDeltaPropertyKey(const std::string &key, const std::string &statement);
+//! The delta.* table property keys Delta knows
+std::vector<std::string> KnownDeltaPropertyKeys();
 //! The app id version of the table of an attached Delta database, as the transaction sees it
 std::optional<uint64_t> GetAppVersion(Context &context, const std::string &name, const std::string &app_id);
 //! Records an app id version for the transaction to commit with its inserts

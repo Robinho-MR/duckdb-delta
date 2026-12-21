@@ -1,6 +1,7 @@
 #include "delta_v2.hpp"
 
 #include <algorithm>
+#include <iterator>
 
 namespace delta_v2 {
 
@@ -1073,8 +1074,8 @@ VirtualTableEntry &DeltaSchema::CreateTable(TableCreateInput &input) {
 	auto name = std::string(input.GetName());
 	if (transaction.pending_create) {
 		if (!database.IsTableName(name)) {
-			throw NotImplementedException("Delta CREATE TABLE must use the attached name ('" +
-			                              database.database_name + "'), found '" + name + "'");
+			throw NotImplementedException("Delta CREATE TABLE must use the attached name ('" + database.database_name +
+			                              "'), found '" + name + "'");
 		}
 		// the table of a CREATE TABLE ... AS, which its insert commits
 		return GetCreateEntry(context, transaction.create_target);
@@ -1158,6 +1159,22 @@ DeltaDatabase &FindDeltaDatabase(Context &context, const std::string &name) {
 
 } // namespace
 
+std::string FindDeltaPropertyKey(const std::string &key) {
+	return FindKnownPropertyKey(key);
+}
+
+void CheckDeltaPropertyKey(const std::string &key, const std::string &statement) {
+	CheckPropertyKey(key, statement);
+}
+
+std::vector<std::string> KnownDeltaPropertyKeys() {
+	std::vector<std::string> result(std::begin(KNOWN_PROPERTY_KEYS), std::end(KNOWN_PROPERTY_KEYS));
+	for (auto feature : KNOWN_TABLE_FEATURES) {
+		result.push_back(std::string("delta.feature.") + feature);
+	}
+	return result;
+}
+
 std::optional<uint64_t> GetAppVersion(Context &context, const std::string &name, const std::string &app_id) {
 	auto &database = FindDeltaDatabase(context, name);
 	auto &transaction = database.GetTransaction(context, false).Cast<DeltaTransaction>();
@@ -1199,6 +1216,7 @@ void RegisterCatalog(Extension &extension, Factory &factory) {
 	    .SetTableClauseSupported(TableClause::SORTED_BY)
 	    .SetTableClauseSupported(TableClause::WITH_OPTIONS);
 	extension.Register(catalog);
+	RegisterCopyFunction(extension, factory);
 }
 
 } // namespace delta_v2

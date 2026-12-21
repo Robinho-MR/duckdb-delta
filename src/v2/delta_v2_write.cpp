@@ -1,6 +1,7 @@
 #include "delta_v2.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <set>
@@ -382,8 +383,9 @@ void CollectNestedNotNull(const DeltaColumn &column, const std::string &ref, con
 	}
 }
 
-void PlanDeltaWrite(ModifyPlanInput &input, const WriteTarget &target) {
-	auto &factory = input.GetContext().GetFactory();
+//! Declares the parquet write of the target on `input`: an insert's write stage, or the COPY of a Delta COPY TO
+template <class INPUT>
+void PlanWriteStage(INPUT &input, Factory &factory, const WriteTarget &target) {
 	auto partitioned = !target.partition_columns.empty();
 	input.WriteFiles("parquet", RootDirectory(target));
 	if (!partitioned) {
@@ -484,31 +486,43 @@ void PlanDeltaWrite(ModifyPlanInput &input, const WriteTarget &target) {
 			input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t(name)));
 			// NULL and the text 'NULL' hash apart
 			auto ref = SQLIdentifier(name);
-			partition_hash += " || chr(31) || CASE WHEN " + ref + " IS NULL THEN 'N' ELSE 'V' || CAST(" + ref +
-			                  " AS VARCHAR) END";
+			partition_hash +=
+			    " || chr(31) || CASE WHEN " + ref + " IS NULL THEN 'N' ELSE 'V' || CAST(" + ref + " AS VARCHAR) END";
 		}
 		input.SetWriteOption("WRITE_PARTITION_COLUMNS", Value::Create(factory, target.write_partition_columns));
 		if (hashed_directories) {
 			// Hive directories would carry the physical names, long and meaningless to a reader of the path. The log
 			// holds the partition values either way, so each partition gets `part-` and 16 hex digits of a hash of its
 			// values, and keeps that directory across writes
-			input.SetWriteOption("PARTITION_PATH",
-			                     Value::Create(factory, varchar_t("'part-' || substring(md5(''" + partition_hash + "), 1, 16)")));
+			input.SetWriteOption("PARTITION_PATH", Value::Create(factory, varchar_t("'part-' || substring(md5(''" +
+			                                                                        partition_hash + "), 1, 16)")));
 		}
 	}
+}
+
+void PlanDeltaWrite(ModifyPlanInput &input, const WriteTarget &target) {
+	PlanWriteStage(input, input.GetContext().GetFactory(), target);
 }
 
 //===--------------------------------------------------------------------===//
 // The written files
 //===--------------------------------------------------------------------===//
 std::vector<DeltaAddedFile> CollectWrittenFiles(VirtualTableModification::SinkInput &input, const WriteTarget &target) {
-	auto &context = input.GetContext();
 	auto files = input.GetWrittenFiles();
 	auto chunk = input.GetChunk();
-	std::optional<Vector> partition_vector;
+	std::vector<Value> partition_maps;
 	if (chunk.GetVectorCount() > 5) {
-		partition_vector = chunk.GetVector(5);
+		auto partition_vector = chunk.GetVector(5);
+		for (idx_t row = 0; row < files.size(); row++) {
+			partition_maps.push_back(partition_vector.GetValue(row));
+		}
 	}
+	return CollectWrittenFiles(input.GetContext(), files, partition_maps, target);
+}
+
+std::vector<DeltaAddedFile> CollectWrittenFiles(Context &context,
+                                                const std::vector<VirtualTableModification::WrittenFile> &files,
+                                                const std::vector<Value> &partition_maps, const WriteTarget &target) {
 	auto root = RootDirectory(target);
 	std::vector<DeltaAddedFile> result;
 	for (idx_t row = 0; row < files.size(); row++) {
@@ -567,8 +581,8 @@ std::vector<DeltaAddedFile> CollectWrittenFiles(VirtualTableModification::SinkIn
 			stats.emplace("__type", field->type);
 			added.statistics.emplace_back(std::move(path), std::move(stats));
 		}
-		if (partition_vector && !target.partition_columns.empty()) {
-			auto map = partition_vector->GetValue(row);
+		if (row < partition_maps.size() && !target.partition_columns.empty()) {
+			auto &map = partition_maps[row];
 			for (idx_t i = 0; !map.IsNull() && i + 1 < map.GetChildCount(); i += 2) {
 				auto key = map.GetChild(i).ToText();
 				auto value = map.GetChild(i + 1);
@@ -648,8 +662,7 @@ std::vector<ffi::ExclusiveEngineData *> MakeAddFilesData(Context &context, const
 	sql += ") t(path, \"partitionValues\", size, \"modificationTime\", stats)";
 	auto connection = context.ConnectInTransaction();
 	// the connection takes the session's time zone, and the kernel would render TIMESTAMPTZ bounds in it
-	auto has_time_zone =
-	    FetchAll(connection.Execute("SELECT count(*) FROM duckdb_settings() WHERE name = 'TimeZone'"));
+	auto has_time_zone = FetchAll(connection.Execute("SELECT count(*) FROM duckdb_settings() WHERE name = 'TimeZone'"));
 	if (!has_time_zone.empty() && has_time_zone[0][0].Get<int64_t>() > 0) {
 		connection.Execute("SET TimeZone = 'UTC'");
 	}
@@ -1053,7 +1066,8 @@ void CheckCreatableColumn(const std::string &statement, const std::string &name,
 }
 
 std::vector<std::string> ResolvePartitionColumns(const std::vector<std::pair<std::string, LogicalType>> &columns,
-                                                 const std::vector<std::string> &keys, const std::string &statement) {
+                                                 const std::vector<std::string> &keys, const std::string &statement,
+                                                 const std::string &clause) {
 	std::vector<std::string> result;
 	for (auto &raw_key : keys) {
 		auto key = raw_key;
@@ -1068,7 +1082,7 @@ std::vector<std::string> ResolvePartitionColumns(const std::vector<std::pair<std
 			}
 		}
 		if (!match) {
-			throw BinderException(statement + ": PARTITIONED BY names column '" + key +
+			throw BinderException(statement + ": " + clause + " names column '" + key +
 			                      "', which the table does not have");
 		}
 		auto &type = match->second;
@@ -1087,7 +1101,7 @@ std::vector<std::string> ResolvePartitionColumns(const std::vector<std::pair<std
 			    match->first + ").");
 		}
 		if (std::find(result.begin(), result.end(), match->first) != result.end()) {
-			throw BinderException(statement + ": PARTITIONED BY names column '" + match->first + "' twice");
+			throw BinderException(statement + ": " + clause + " names column '" + match->first + "' twice");
 		}
 		result.push_back(match->first);
 	}
@@ -1296,9 +1310,422 @@ uint64_t CreateTableTransaction::Commit(Context &context) {
 		path.pop_back();
 	}
 	DeltaLog(context, LogLevel::LOG_DEBUG, "delta.CreateTable",
-	         "Created " + path + " at version " + std::to_string(version) + ", adding " +
-	             std::to_string(added_files) + " files with data_change " + (request.data_change ? "true" : "false"));
+	         "Created " + path + " at version " + std::to_string(version) + ", adding " + std::to_string(added_files) +
+	             " files with data_change " + (request.data_change ? "true" : "false"));
 	return version;
+}
+
+//===--------------------------------------------------------------------===//
+// COPY ... TO ... (FORMAT delta)
+//===--------------------------------------------------------------------===//
+namespace {
+
+constexpr const char *COPY_STATEMENT = "Delta COPY TO";
+constexpr const char *COPY_ROWS = "__delta_copy_rows";
+
+//! COPY's generic options, which the function receives as its own and which say nothing about a table
+constexpr const char *GENERIC_COPY_OPTIONS[] = {
+    "use_tmp_file",
+    "overwrite_or_ignore",
+    "overwrite",
+    "append",
+    "filename_pattern",
+    "file_extension",
+    "per_thread_output",
+    "batch_size",
+    "row_group_size",
+    "batch_size_bytes",
+    "row_group_size_bytes",
+    "file_size_bytes",
+    "batches_per_file",
+    "row_groups_per_file",
+    "order_by",
+    "return_files",
+    "return_stats",
+    "return_column_types",
+    "preserve_order",
+    "write_partition_columns",
+    "write_empty_file",
+    "hive_file_pattern",
+};
+
+bool IsGenericCopyOption(const std::string &name) {
+	auto lower = Lower(name);
+	for (auto option : GENERIC_COPY_OPTIONS) {
+		if (lower == option) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The values of an option: a TUPLE when it was given more than one
+std::vector<Value> OptionValues(Value value) {
+	std::vector<Value> result;
+	if (!value.IsNull() && value.GetLogicalType().GetTypeId() == LogicalTypeId::TUPLE) {
+		for (idx_t i = 0; i < value.GetChildCount(); i++) {
+			result.push_back(value.GetChild(i));
+		}
+	} else {
+		result.push_back(std::move(value));
+	}
+	return result;
+}
+
+//! An unknown option, with the options it may have meant, as DuckDB refuses an undeclared one
+[[noreturn]] void ThrowUnknownCopyOption(const std::string &name) {
+	std::vector<std::string> candidates = {"partition_by", "with_properties"};
+	for (auto &key : KnownDeltaPropertyKeys()) {
+		candidates.push_back(key);
+	}
+	auto lower = Lower(name);
+	auto common_prefix = [&](const std::string &candidate) {
+		auto other = Lower(candidate);
+		idx_t length = 0;
+		while (length < lower.size() && length < other.size() && lower[length] == other[length]) {
+			length++;
+		}
+		return length;
+	};
+	std::stable_sort(candidates.begin(), candidates.end(),
+	                 [&](const std::string &a, const std::string &b) { return common_prefix(a) > common_prefix(b); });
+	std::string message = "Unrecognized option \"" + name + "\" for delta\nCandidate options: ";
+	for (idx_t i = 0; i < candidates.size() && i < 5; i++) {
+		message += (i ? ", \"" : "\"") + candidates[i] + "\"";
+	}
+	throw NotImplementedException(message);
+}
+
+//! COPY lowercases option names and does not parse a dotted one, while Delta property keys are dotted and
+//! case-sensitive, so the table properties come as one option, a MAP or a STRUCT, keys as given
+std::vector<std::pair<std::string, std::string>> GetWithProperties(const std::vector<Value> &values) {
+	if (values.size() != 1 || values[0].IsNull()) {
+		throw BinderException("Delta COPY TO: WITH_PROPERTIES takes one MAP or STRUCT, e.g. "
+		                      "WITH_PROPERTIES {'delta.appendOnly': 'true'}");
+	}
+	auto &value = values[0];
+	auto type = value.GetLogicalType();
+	std::vector<std::pair<std::string, std::string>> result;
+	auto add = [&](const std::string &key, const Value &property) {
+		if (property.IsNull()) {
+			throw BinderException("NULL is not a valid value for Delta table property '" + key + "'");
+		}
+		CheckDeltaPropertyKey(key, COPY_STATEMENT);
+		result.emplace_back(key, property.ToText());
+	};
+	switch (type.GetTypeId()) {
+	case LogicalTypeId::STRUCT:
+		for (idx_t i = 0; i < value.GetChildCount(); i++) {
+			add(type.GetStructChildName(i), value.GetChild(i));
+		}
+		break;
+	case LogicalTypeId::MAP:
+		for (idx_t i = 0; i + 1 < value.GetChildCount(); i += 2) {
+			add(value.GetChild(i).ToText(), value.GetChild(i + 1));
+		}
+		break;
+	default:
+		throw BinderException("Delta COPY TO: WITH_PROPERTIES takes a MAP or a STRUCT, not " + type.ToText());
+	}
+	return result;
+}
+
+CreateTableTransaction::Request CopyRequest(const CreateTableTransaction::Request &request) {
+	CreateTableTransaction::Request result;
+	result.path = request.path;
+	for (auto &column : request.columns) {
+		result.columns.emplace_back(column.first, column.second.Copy());
+	}
+	result.partition_columns = request.partition_columns;
+	result.properties = request.properties;
+	result.data_change = request.data_change;
+	result.catalog_table_id = request.catalog_table_id;
+	return result;
+}
+
+struct DeltaCopyData {
+	explicit DeltaCopyData(CreateTableTransaction::Request request_p)
+	    : request(std::move(request_p)), committed(std::make_shared<std::atomic<bool>>(false)) {
+	}
+	DeltaCopyData(const DeltaCopyData &other)
+	    : request(CopyRequest(other.request)), path(other.path), column_names(other.column_names),
+	      committed(other.committed) {
+	}
+
+	CreateTableTransaction::Request request;
+	//! The path as the statement gives it
+	std::string path;
+	std::vector<std::string> column_names;
+	//! Whether this plan created its table: a prepared COPY creates it once
+	std::shared_ptr<std::atomic<bool>> committed;
+};
+
+struct DeltaCopyState {
+	std::mutex lock;
+	std::optional<ColumnDataCollection> rows;
+};
+
+void DeltaCopyBind(CopyFunction::CopyToBindInput &input) {
+	auto &context = input.GetContext();
+	auto path = input.GetFilePath();
+	if (path.empty()) {
+		throw BinderException("Delta COPY TO needs the path of the table to create");
+	}
+	CreateTableTransaction::Request request;
+	request.path = path;
+	request.data_change = true;
+	std::vector<std::string> column_names;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		auto name = input.GetColumnName(i);
+		auto type = input.GetColumnType(i);
+		// before the options, as CREATE and CREATE TABLE AS refuse columns before theirs
+		CheckCreatableColumn(COPY_STATEMENT, name, type,
+		                     "Cast the column in the query to a type Delta can store, e.g. ::BIGINT or ::VARCHAR.");
+		column_names.push_back(name);
+		request.columns.emplace_back(name, std::move(type));
+	}
+
+	std::vector<std::pair<std::string, std::string>> bare_properties;
+	for (idx_t i = 0; i < input.GetOptionCount(); i++) {
+		auto key = input.GetOptionName(i);
+		auto values = OptionValues(input.GetOptionValue(i));
+		if (Lower(key) == "partition_by") {
+			std::vector<std::string> keys;
+			for (auto &value : values) {
+				if (value.IsNull()) {
+					throw BinderException("Delta COPY TO: PARTITION_BY takes column names, not NULL");
+				}
+				keys.push_back(value.ToText());
+			}
+			request.partition_columns = ResolvePartitionColumns(request.columns, keys, COPY_STATEMENT, "PARTITION_BY");
+			continue;
+		}
+		if (Lower(key) == "with_properties") {
+			auto properties = GetWithProperties(values);
+			request.properties.insert(request.properties.end(), properties.begin(), properties.end());
+			continue;
+		}
+		auto known = FindDeltaPropertyKey(key);
+		if (!known.empty()) {
+			if (values.size() != 1 || values[0].IsNull()) {
+				throw BinderException("Delta COPY TO: table property '" + known + "' takes one value");
+			}
+			bare_properties.emplace_back(known, values[0].ToText());
+			continue;
+		}
+		if (IsGenericCopyOption(key)) {
+			throw NotImplementedException(
+			    "Delta COPY TO does not take the option '" + Lower(key) +
+			    "': it takes PARTITION_BY, WITH_PROPERTIES {...} and known delta.* table "
+			    "properties. It always creates a new table, and writes the files as the table "
+			    "needs them");
+		}
+		ThrowUnknownCopyOption(key);
+	}
+	for (auto &property : bare_properties) {
+		for (auto &given : request.properties) {
+			if (given.first == property.first) {
+				throw BinderException("Delta COPY TO: table property '" + property.first +
+				                      "' is given both as an option and in WITH_PROPERTIES; give it once");
+			}
+		}
+		request.properties.push_back(property);
+	}
+	// as CREATE takes its `location` option: it names the path, which here is COPY's target
+	bool has_location = false;
+	std::vector<std::pair<std::string, std::string>> properties;
+	for (auto &property : request.properties) {
+		auto lower = Lower(property.first);
+		if (lower == "path") {
+			throw BinderException("Delta COPY TO names the destination with 'location', not 'path'");
+		}
+		if (lower != "location") {
+			properties.push_back(property);
+			continue;
+		}
+		if (has_location) {
+			throw BinderException("Delta COPY TO: 'location' is given twice");
+		}
+		has_location = true;
+		if (ToDeltaPath(context, property.second) != ToDeltaPath(context, path)) {
+			throw NotImplementedException("Delta COPY TO can only create a table at its target path ('" + path +
+			                              "'), not at '" + property.second + "'");
+		}
+	}
+	request.properties = std::move(properties);
+	std::sort(request.properties.begin(), request.properties.end());
+	for (idx_t i = 1; i < request.properties.size(); i++) {
+		if (request.properties[i].first == request.properties[i - 1].first) {
+			throw BinderException("Delta COPY TO: table property '" + request.properties[i].first + "' is given twice");
+		}
+	}
+	if (DeltaLogExistsAt(context, path)) {
+		throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG, "Delta COPY TO creates a new Delta table, but '" + path +
+		                                                      "' already holds one: choose another path");
+	}
+	DeltaCopyData data(std::move(request));
+	data.path = path;
+	data.column_names = std::move(column_names);
+	input.SetBindData<DeltaCopyData>(std::move(data));
+}
+
+void DeltaCopyInit(CopyFunction::CopyToInitInput &input) {
+	input.SetInitData<DeltaCopyState>();
+}
+
+void DeltaCopyBatch(CopyFunction::CopyToBatchInput &input) {
+	input.SetBatchData<ColumnDataCollection>(input.TakeBatch());
+}
+
+void DeltaCopyFlush(CopyFunction::CopyToFlushInput &input) {
+	auto &state = input.GetInitData<DeltaCopyState>();
+	auto &batch = input.GetBatchData<ColumnDataCollection>();
+	std::lock_guard<std::mutex> guard(state.lock);
+	if (!state.rows) {
+		state.rows.emplace(std::move(batch));
+	} else {
+		state.rows->Combine(std::move(batch));
+	}
+}
+
+//! The COPY that writes the files of the target, from the write stage an insert declares
+struct CopyWriteStage {
+	void WriteFiles(const std::string &, const std::string &path_p) {
+		path = path_p;
+	}
+	void SetWriteOption(const std::string &name, const Value &value) {
+		if (name == "PARTITION_BY") {
+			partition_by.push_back(SQLIdentifier(value.ToText()));
+		} else if (name == "PARTITION_PATH") {
+			options += ", PARTITION_PATH " + value.ToText();
+		} else {
+			options += ", " + name + " " + value.ToSQLString();
+		}
+	}
+	void AddWriteColumn(const std::string &name, const std::string &expression) {
+		columns.push_back(expression + " AS " + SQLIdentifier(name));
+	}
+	std::string ToSQL() const {
+		std::string select;
+		for (auto &column : columns) {
+			select += (select.empty() ? "" : ", ") + column;
+		}
+		std::string partitions;
+		for (auto &column : partition_by) {
+			partitions += (partitions.empty() ? "" : ", ") + column;
+		}
+		return "COPY (SELECT " + (select.empty() ? std::string("*") : select) + " FROM " + COPY_ROWS + ") TO " +
+		       SQLString(path) + " (FORMAT parquet, RETURN_STATS" +
+		       (partitions.empty() ? std::string() : ", PARTITION_BY (" + partitions + ")") + options + ")";
+	}
+
+	std::string path;
+	std::string options;
+	std::vector<std::string> partition_by;
+	std::vector<std::string> columns;
+};
+
+std::map<std::string, std::map<std::string, std::string>> ColumnStatistics(const Value &value) {
+	std::map<std::string, std::map<std::string, std::string>> result;
+	for (idx_t i = 0; !value.IsNull() && i + 1 < value.GetChildCount(); i += 2) {
+		auto &stats = result[value.GetChild(i).ToText()];
+		auto entries = value.GetChild(i + 1);
+		for (idx_t j = 0; !entries.IsNull() && j + 1 < entries.GetChildCount(); j += 2) {
+			auto entry = entries.GetChild(j + 1);
+			if (!entry.IsNull()) {
+				stats[entries.GetChild(j).ToText()] = entry.ToText();
+			}
+		}
+	}
+	return result;
+}
+
+std::set<std::string> FilesBelow(Context &context, const std::string &root) {
+	try {
+		auto files = context.GetFileSystem().Glob(root + "/**");
+		return std::set<std::string>(files.begin(), files.end());
+	} catch (std::exception &) {
+		return {};
+	}
+}
+
+void DeltaCopyFinalize(CopyFunction::CopyToFinalizeInput &input) {
+	auto &context = input.GetContext();
+	auto &data = input.GetBindData<DeltaCopyData>();
+	auto &state = input.GetInitData<DeltaCopyState>();
+	if (DeltaLogExistsAt(context, data.path)) {
+		throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG,
+		                std::string("Delta COPY TO creates a new Delta table, but '") + data.path +
+		                    (data.committed->load() ? "' already holds one: choose another path"
+		                                            : "' already holds one, created while this statement ran: choose "
+		                                              "another path"));
+	}
+	CreateTableTransaction create(context, CopyRequest(data.request));
+	auto target = create.GetWriteTarget(data.path);
+	auto root = RootDirectory(target);
+	auto existing = FilesBelow(context, root);
+	std::vector<DeltaAddedFile> files;
+	try {
+		if (state.rows && state.rows->GetRowCount() > 0) {
+			CopyWriteStage stage;
+			PlanWriteStage(stage, context.GetFactory(), target);
+			auto connection = context.ConnectInTransaction();
+			auto statements = connection.ParseSQL(stage.ToSQL());
+			auto statement = statements.Next();
+			statement.AddCollection(COPY_ROWS, *state.rows, data.column_names);
+			std::vector<VirtualTableModification::WrittenFile> written;
+			std::vector<Value> partition_maps;
+			for (auto &row : FetchAll(connection.Execute(statement))) {
+				VirtualTableModification::WrittenFile file;
+				file.path = GetText(row[0]);
+				file.row_count = static_cast<idx_t>(std::stoull(GetText(row[1])));
+				file.file_size = static_cast<idx_t>(std::stoull(GetText(row[2])));
+				file.column_statistics = ColumnStatistics(row[4]);
+				written.push_back(std::move(file));
+				partition_maps.push_back(CopyValue(context.GetFactory(), row[5]));
+			}
+			files = CollectWrittenFiles(context, written, partition_maps, target);
+		}
+		create.AddFiles(MakeAddFilesData(context, target, files));
+		create.Commit(context);
+	} catch (std::exception &ex) {
+		std::string message = ex.what();
+		bool taken = false;
+		try {
+			taken = DeltaTableExistsAt(context, create.request.path);
+		} catch (...) {
+		}
+		for (auto &file : FilesBelow(context, root)) {
+			if (!existing.count(file)) {
+				try {
+					context.GetFileSystem().Remove(file);
+				} catch (...) {
+				}
+			}
+		}
+		if (taken) {
+			throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG,
+			                "Delta COPY TO creates a new Delta table, but '" + data.path +
+			                    "' already holds one, created while this statement ran: choose another path (" +
+			                    message + ")");
+		}
+		throw;
+	}
+	data.committed->store(true);
+}
+
+} // namespace
+
+void RegisterCopyFunction(Extension &extension, Factory &factory) {
+	auto copy = CopyFunction::Create(factory);
+	copy.SetName("delta")
+	    .SetHandlesGenericOptions(true)
+	    .SetCopyToBindCallback(DeltaCopyBind)
+	    .SetCopyToInitCallback(DeltaCopyInit)
+	    .SetCopyToBatchCallback(DeltaCopyBatch)
+	    .SetCopyToFlushCallback(DeltaCopyFlush)
+	    .SetCopyToFinalizeCallback(DeltaCopyFinalize);
+	extension.Register(copy);
 }
 
 } // namespace delta_v2

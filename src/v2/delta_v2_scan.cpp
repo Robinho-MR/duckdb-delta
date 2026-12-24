@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace delta_v2 {
 
@@ -67,22 +69,116 @@ Value MakeSchemaMap(Factory &factory, const std::vector<DeltaColumn> &columns, C
 	return Value::CreateMap(factory, entries);
 }
 
-//! The mapping the reader resolves the columns of the files with. An id-mode table whose files may lack field ids is
-//! read by physical name under the lenient policy
-ColumnMappingMode ReaderMappingMode(Context &context, const DeltaTable &table) {
-	if (table.mapping_mode != ColumnMappingMode::ID) {
-		return table.mapping_mode;
-	}
+//! Whether delta_column_mapping_policy is 'lenient' (else 'strict'); read when a file without field ids is found
+bool LenientColumnMapping(Context &context) {
 	auto policy = GetSetting(context, COLUMN_MAPPING_POLICY_SETTING);
 	auto text = policy && !policy->IsNull() ? Lower(policy->ToText()) : std::string("strict");
 	if (text == "strict") {
-		return ColumnMappingMode::ID;
+		return false;
 	}
 	if (text == "lenient") {
-		return ColumnMappingMode::NAME;
+		return true;
 	}
 	throw InvalidInputException("delta_column_mapping_policy must be 'strict' or 'lenient', not '" + policy->ToText() +
 	                            "'");
+}
+
+//! An element of the parquet schema of a file
+struct FileSchemaNode {
+	std::string name;
+	std::optional<int32_t> field_id;
+	std::vector<FileSchemaNode> children;
+};
+
+//! Builds the node at rows[next] (in schema order) and its descendants
+FileSchemaNode BuildFileSchemaNode(const std::vector<std::vector<Value>> &rows, idx_t begin, idx_t end, idx_t &next) {
+	if (next >= end) {
+		throw IOException("Truncated parquet schema");
+	}
+	auto &row = rows[next++];
+	FileSchemaNode node;
+	node.name = GetText(row[2]);
+	if (!row[4].IsNull()) {
+		node.field_id = static_cast<int32_t>(std::stoll(GetText(row[4])));
+	}
+	auto child_count = row[3].IsNull() ? 0 : std::stoull(GetText(row[3]));
+	for (idx_t i = 0; i < child_count; i++) {
+		node.children.push_back(BuildFileSchemaNode(rows, begin, end, next));
+	}
+	return node;
+}
+
+bool AllHaveFieldIds(const FileSchemaNode &root) {
+	for (auto &column : root.children) {
+		if (!column.field_id) {
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string MatchName(const DeltaColumn &column, bool physical) {
+	return Lower(physical ? column.physical_name : column.name);
+}
+
+//! Whether every column of the file has a table column of that physical (or logical) name, so name matching resolves
+//! the whole file rather than part of it
+bool CoveredByNames(const FileSchemaNode &root, const std::vector<DeltaColumn> &columns, bool physical) {
+	std::unordered_set<std::string> names;
+	for (auto &column : columns) {
+		names.insert(MatchName(column, physical));
+	}
+	for (auto &column : root.children) {
+		if (names.find(Lower(column.name)) == names.end()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void AddFieldIds(const FileSchemaNode &node, const DeltaColumn &column, const std::string &path, bool physical,
+                 std::vector<std::pair<std::string, int32_t>> &out);
+
+//! The field ids of the children of a file element, matched by name against the fields of a table struct
+void AddStructFieldIds(const FileSchemaNode &node, const std::vector<DeltaColumn> &columns, const std::string &prefix,
+                       bool physical, std::vector<std::pair<std::string, int32_t>> &out) {
+	for (auto &column : columns) {
+		auto name = MatchName(column, physical);
+		for (auto &child : node.children) {
+			if (Lower(child.name) == name) {
+				AddFieldIds(child, column, (prefix.empty() ? "" : prefix + ".") + SQLIdentifier(child.name), physical,
+				            out);
+				break;
+			}
+		}
+	}
+}
+
+//! A file element and its descendants take the ids of a table column, by the paths of the reader's columns. A list
+//! element and a map's key and value are paired by position; the paths the reader does not have are ignored
+void AddFieldIds(const FileSchemaNode &node, const DeltaColumn &column, const std::string &path, bool physical,
+                 std::vector<std::pair<std::string, int32_t>> &out) {
+	if (column.field_id) {
+		out.emplace_back(path, *column.field_id);
+	}
+	if (column.nested == "STRUCT") {
+		AddStructFieldIds(node, column.children, path, physical, out);
+	} else if ((column.nested == "LIST" || column.nested == "MAP") && node.children.size() == 1) {
+		// the repeated group (`list`, `key_value`) holds the element, or the key and the value
+		auto &repeated = node.children[0];
+		auto group = path + "." + SQLIdentifier(repeated.name);
+		if (column.nested == "LIST" && repeated.children.size() != 1) {
+			// a two-level list: the repeated element is the element
+			AddFieldIds(repeated, column.children[0], group, physical, out);
+			return;
+		}
+		for (idx_t i = 0; i < column.children.size() && i < repeated.children.size(); i++) {
+			auto &child = repeated.children[i];
+			auto name = SQLIdentifier(child.name);
+			AddFieldIds(child, column.children[i], path + "." + name, physical, out);
+			AddFieldIds(child, column.children[i], group + "." + name, physical, out);
+		}
+	}
 }
 
 } // namespace
@@ -584,6 +680,8 @@ struct ScanFile {
 	std::optional<std::string> filter_query;
 	std::vector<std::pair<std::string, std::optional<std::string>>> column_values;
 	uint64_t file_number = 0;
+	//! The field ids of a file without them, by column path, as the lenient policy matched its columns by name
+	std::optional<std::vector<std::pair<std::string, int32_t>>> field_ids;
 };
 
 //! A kernel scan of a snapshot with a predicate, listing its files batch by batch
@@ -782,7 +880,7 @@ private:
 // The scan function: lists the data files for read_parquet
 //===--------------------------------------------------------------------===//
 constexpr const char *SCAN_FILE_TYPE = "STRUCT(filename VARCHAR, row_count UBIGINT, filter_query VARCHAR, "
-                                       "column_values MAP(VARCHAR, VARCHAR))";
+                                       "column_values MAP(VARCHAR, VARCHAR), field_ids MAP(VARCHAR, INTEGER))";
 constexpr const char *FILE_NUMBER_COLUMN = "delta_file_number";
 
 struct ScanState {
@@ -816,6 +914,66 @@ void LogFilterPushdown(Context &context, const DeltaScanData &data, idx_t files_
 	             filters + "], 'files_before': NULL, 'files_after': " + std::to_string(files_after) + "}");
 }
 
+//! An id-mode file without parquet field ids does not conform to the protocol's reader requirements for column
+//! mapping. The policy decides between refusing it and matching its columns by name: physical names first, then the
+//! logical names DuckDB wrote into id-mode tables before it emitted field ids. A rung has to cover every column in the
+//! file, so a file never reads half by name and half as NULL. The footers of a batch are read in one query
+void CheckFieldIds(Context &context, const DeltaTable &table, std::vector<ScanFile> &files) {
+	std::string paths;
+	for (auto &file : files) {
+		paths += (paths.empty() ? "" : ", ") + SQLString(file.path);
+	}
+	auto rows = QueryInTransaction(context, "SELECT file_name, column_id, name, num_children, field_id FROM "
+	                                        "parquet_schema([" +
+	                                            paths + "]) ORDER BY file_name, column_id");
+	std::unordered_map<std::string, std::pair<idx_t, idx_t>> ranges;
+	for (idx_t begin = 0; begin < rows.size();) {
+		auto name = GetText(rows[begin][0]);
+		auto end = begin;
+		while (end < rows.size() && GetText(rows[end][0]) == name) {
+			end++;
+		}
+		ranges[name] = {begin, end};
+		begin = end;
+	}
+	for (auto &file : files) {
+		auto range = ranges.find(file.path);
+		if (range == ranges.end()) {
+			throw IOException("Could not read the parquet schema of '" + file.path + "'");
+		}
+		auto next = range->second.first;
+		auto root = BuildFileSchemaNode(rows, range->second.first, range->second.second, next);
+		if (AllHaveFieldIds(root)) {
+			continue;
+		}
+		if (!LenientColumnMapping(context)) {
+			throw InvalidInputException("File '" + file.path +
+			                            "' has no parquet field ids, which the table's column mapping mode 'id' "
+			                            "requires. Set delta_column_mapping_policy = 'lenient' to match its columns by "
+			                            "name instead");
+		}
+		bool matched = false;
+		for (bool physical : {true, false}) {
+			if (!CoveredByNames(root, table.columns, physical)) {
+				continue;
+			}
+			std::vector<std::pair<std::string, int32_t>> field_ids;
+			AddStructFieldIds(root, table.columns, "", physical, field_ids);
+			file.field_ids = std::move(field_ids);
+			DeltaLog(context, LogLevel::LOG_WARNING, "delta.ColumnMapping",
+			         "File '" + file.path + "' has no parquet field ids; its columns were matched by " +
+			             (physical ? "physical" : "logical") + " name under delta_column_mapping_policy = 'lenient'");
+			matched = true;
+			break;
+		}
+		if (!matched) {
+			throw InvalidInputException("File '" + file.path +
+			                            "' has no parquet field ids, and its column names match neither the physical "
+			                            "nor the logical names of the table's schema");
+		}
+	}
+}
+
 void ScanExec(TableFunction::ExecInput &input) {
 	auto &data = input.GetBindData<DeltaScanData>();
 	auto &state = input.GetGlobalState<ScanState>();
@@ -824,7 +982,11 @@ void ScanExec(TableFunction::ExecInput &input) {
 	while (state.next >= state.pending.size()) {
 		state.pending.clear();
 		state.next = 0;
-		if (!state.lister->Next(factory, state.pending) && state.pending.empty()) {
+		auto more = state.lister->Next(factory, state.pending);
+		if (!state.pending.empty() && data.table->mapping_mode == ColumnMappingMode::ID) {
+			CheckFieldIds(context, *data.table, state.pending);
+		}
+		if (!more && state.pending.empty()) {
 			break;
 		}
 	}
@@ -854,6 +1016,15 @@ void ScanExec(TableFunction::ExecInput &input) {
 		values.emplace_back(Value::Create(factory, varchar_t(FILE_NUMBER_COLUMN)),
 		                    Value::Create(factory, varchar_t(std::to_string(file.file_number))));
 		fields.emplace_back("column_values", Value::CreateMap(factory, values));
+		if (file.field_ids && !file.field_ids->empty()) {
+			std::vector<std::pair<Value, Value>> ids;
+			for (auto &entry : *file.field_ids) {
+				ids.emplace_back(Value::Create(factory, varchar_t(entry.first)), Value::Create(factory, entry.second));
+			}
+			fields.emplace_back("field_ids", Value::CreateMap(factory, ids));
+		} else {
+			fields.emplace_back("field_ids", Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, INTEGER)")));
+		}
 		files.SetValue(row, Value::CreateStruct(factory, fields));
 	}
 }
@@ -909,7 +1080,7 @@ template <class INPUT>
 static void BindScanInternal(INPUT &input, std::shared_ptr<DeltaTable> table, const DeltaScanOptions &options) {
 	auto &context = input.GetContext();
 	auto &factory = context.GetFactory();
-	auto mode = ReaderMappingMode(context, *table);
+	auto mode = table->mapping_mode;
 	auto depth = SchemaDepth(table->columns);
 	input.SetReaderOption("schema", MakeSchemaMap(factory, table->columns, mode, 0, depth));
 	input.SetReaderOption("allow_empty", Value::Create(factory, true));

@@ -655,6 +655,41 @@ void RegisterCast(Extension &extension, Factory &factory, const LogicalType &sou
 	extension.Register(cast);
 }
 
+//! A kind is not a count, whatever its storage: `ym::INTEGER` is refused while the cast is bound
+struct NumberCastRefusal {
+	std::string message;
+};
+
+void RefuseNumberCast(ScalarFunction::BindInput &input) {
+	throw ConversionException(input.GetUserData<NumberCastRefusal>().message);
+}
+
+void UnreachableNumberCast(ScalarFunction::ExecInput &) {
+	throw InternalException("A cast of a Delta interval to a number should have been refused at bind");
+}
+
+void RegisterNumberCastRefusals(Extension &extension, Factory &factory, const LogicalType &kind, const char *name) {
+	for (auto number : {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER",
+	                    "UBIGINT", "UHUGEINT", "FLOAT", "DOUBLE"}) {
+		auto target = factory.ParseType(number);
+		auto function = ScalarFunction::Create(factory);
+		function.SetName("__delta_interval_cast");
+		function.WithSignature([&](FunctionSignature &signature) {
+			signature.AddParameter(kind.Copy());
+			signature.SetReturnType(target.Copy());
+		});
+		function.SetBindCallback(RefuseNumberCast);
+		function.SetExecCallback(UnreachableNumberCast);
+		function.SetUserData<NumberCastRefusal>(NumberCastRefusal {std::string("Cannot cast ") + name + " to " +
+		                                                           number + ": a Delta interval is not a number"});
+		auto cast = CastFunction::Create(factory);
+		cast.SetSourceType(kind.Copy()).SetTargetType(target.Copy());
+		cast.SetFunction(function);
+		cast.SetTryFunction(function);
+		extension.Register(cast);
+	}
+}
+
 //! The name `+`, `-`, `add` or `subtract` is registered under, as the refusal names it
 struct ArithmeticName {
 	std::string name;
@@ -781,6 +816,8 @@ void RegisterIntervalTypes(Extension &extension, Factory &factory) {
 	RegisterCast(extension, factory, interval, day_time, IntervalCast<ToDayTime>, -1, IntervalTryCast<ToDayTime>);
 	RegisterCast(extension, factory, year_month, interval, KindToInterval, 1);
 	RegisterCast(extension, factory, day_time, interval, KindToInterval, 1);
+	RegisterNumberCastRefusals(extension, factory, year_month, YEAR_MONTH_NAME);
+	RegisterNumberCastRefusals(extension, factory, day_time, DAY_TIME_NAME);
 	// `add` and `subtract` are separate catalog entries from `+` and `-`, so each gets the overloads
 	for (auto name : {"+", "add"}) {
 		RegisterArithmetic<false>(extension, factory, name, year_month, day_time);

@@ -1,0 +1,52 @@
+# name: test/sql/inlined/interval/cast_to_number.test
+# description: a Delta interval kind does not cast to a number, whatever its storage unit; it still casts to VARCHAR
+# group: [interval]
+
+require parquet
+
+require delta
+
+statement ok
+CREATE VIEW t AS FROM delta_scan('data/inlined/interval/spark_interval');
+
+statement error
+SELECT ym::INTEGER FROM t;
+----
+Cannot cast INTERVAL_YEAR_MONTH to INTEGER: a Delta interval is not a number
+
+statement error
+SELECT ym::DOUBLE FROM t;
+----
+Cannot cast INTERVAL_YEAR_MONTH to DOUBLE: a Delta interval is not a number
+
+statement error
+SELECT ym::HUGEINT FROM t;
+----
+Cannot cast INTERVAL_YEAR_MONTH to HUGEINT: a Delta interval is not a number
+
+statement error
+SELECT dt::INTEGER FROM t;
+----
+Cannot cast INTERVAL_DAY_TIME to INTEGER: a Delta interval is not a number
+
+statement error
+SELECT dt::DOUBLE FROM t;
+----
+Cannot cast INTERVAL_DAY_TIME to DOUBLE: a Delta interval is not a number
+
+statement error
+SELECT dt::HUGEINT FROM t;
+----
+Cannot cast INTERVAL_DAY_TIME to HUGEINT: a Delta interval is not a number
+
+# TRY_CAST is refused the same way: the cast is refused while it is bound, not per row
+
+statement error
+SELECT TRY_CAST(dt AS BIGINT) FROM t;
+----
+Cannot cast INTERVAL_DAY_TIME to BIGINT: a Delta interval is not a number
+
+query II
+SELECT ym::VARCHAR, dt::VARCHAR FROM t WHERE id = 1;
+----
+1 year 2 months	76:05:06.789123

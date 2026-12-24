@@ -1,0 +1,38 @@
+# name: test/sql/main/writing/nested_null_filter.test
+# description: IS [NOT] NULL on a struct, list or map column filters the rows without reaching the kernel
+# group: [writing]
+
+require parquet
+
+require delta
+
+statement ok
+ATTACH '{TEMP_DIR}/delta_nested_null_filter' AS nn (TYPE delta);
+
+statement ok
+CREATE TABLE nn.nn (id INTEGER, s STRUCT(x INTEGER, inner_s STRUCT(z VARCHAR)), l INTEGER[], m MAP(VARCHAR, INTEGER));
+
+statement ok
+INSERT INTO nn.nn VALUES (1, {'x': 1, 'inner_s': {'z': 'a'}}, [1], MAP {'k': 1}), (2, NULL, NULL, NULL);
+
+# The kernel's predicates name leaf columns only, so these are not pushed into file skipping
+query II
+SELECT id, s.inner_s.z FROM nn.nn WHERE s IS NOT NULL ORDER BY id;
+----
+1	a
+
+query I
+SELECT id FROM nn.nn WHERE s IS NULL AND l IS NULL AND m IS NULL ORDER BY id;
+----
+2
+
+query I
+SELECT id FROM nn.nn WHERE s.inner_s IS NOT NULL ORDER BY id;
+----
+1
+
+# A leaf field below a struct still is
+query I
+SELECT id FROM nn.nn WHERE s.x IS NOT NULL ORDER BY id;
+----
+1

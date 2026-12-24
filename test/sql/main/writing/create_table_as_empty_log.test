@@ -1,0 +1,59 @@
+# name: test/sql/main/writing/create_table_as_empty_log.test
+# description: CREATE TABLE ... AS refuses a local path whose _delta_log directory exists, even when it is empty
+# group: [writing]
+
+require parquet
+
+require delta
+
+require notwindows
+
+# A partitioned COPY of no rows leaves an empty directory
+statement ok
+COPY (SELECT 1 AS p, 1 AS marker WHERE false) TO '{TEMP_DIR}/ctas_empty_log' (FORMAT csv, PARTITION_BY (p));
+
+statement ok
+COPY (SELECT 1 AS p, 1 AS marker WHERE false) TO '{TEMP_DIR}/ctas_empty_log/_delta_log' (FORMAT csv, PARTITION_BY (p));
+
+query I
+SELECT replace(file, '{TEMP_DIR}/ctas_empty_log/', '') FROM glob('{TEMP_DIR}/ctas_empty_log/*/');
+----
+_delta_log
+
+query I
+SELECT count(*) FROM glob('{TEMP_DIR}/ctas_empty_log/_delta_log/*');
+----
+0
+
+statement ok
+ATTACH '{TEMP_DIR}/ctas_empty_log' AS empty_log (TYPE delta);
+
+statement error
+CREATE TABLE empty_log.empty_log AS SELECT 1 AS id;
+----
+Delta CREATE TABLE AS creates a new Delta table, but '{TEMP_DIR}/ctas_empty_log' already holds one: choose another path
+
+# Nothing was written, and the directory stays
+query I
+SELECT count(*) FROM glob('{TEMP_DIR}/ctas_empty_log/**/*.parquet');
+----
+0
+
+query I
+SELECT replace(file, '{TEMP_DIR}/ctas_empty_log/', '') FROM glob('{TEMP_DIR}/ctas_empty_log/*/');
+----
+_delta_log
+
+# A path without a _delta_log takes the CTAS
+statement ok
+ATTACH '{TEMP_DIR}/ctas_no_log' AS no_log (TYPE delta);
+
+query I
+CREATE TABLE no_log.no_log AS SELECT 1 AS id;
+----
+1
+
+query I
+SELECT id FROM no_log.no_log;
+----
+1

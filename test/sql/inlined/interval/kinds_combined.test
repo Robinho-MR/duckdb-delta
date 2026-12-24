@@ -1,0 +1,95 @@
+# name: test/sql/inlined/interval/kinds_combined.test
+# description: + and - refuse a year-month and a day-time interval together, at bind; a string takes the kind next to it
+# group: [interval]
+
+require parquet
+
+require delta
+
+statement ok
+CREATE VIEW t AS FROM delta_scan('data/inlined/interval/spark_interval');
+
+statement error
+SELECT ym + dt FROM t;
+----
+Cannot apply "+" to INTERVAL_YEAR_MONTH and INTERVAL_DAY_TIME: Delta keeps year-month and day-time intervals apart. Cast to INTERVAL first to use DuckDB's INTERVAL semantics
+
+statement error
+SELECT dt - ym FROM t;
+----
+Cannot apply "-" to INTERVAL_DAY_TIME and INTERVAL_YEAR_MONTH
+
+statement error
+SELECT s.n - s.gap FROM t;
+----
+Delta keeps year-month and day-time intervals apart
+
+statement error
+SELECT add(ym, dt) FROM t;
+----
+Cannot apply "add" to INTERVAL_YEAR_MONTH and INTERVAL_DAY_TIME
+
+statement error
+SELECT subtract(dt, ym) FROM t;
+----
+Cannot apply "subtract" to INTERVAL_DAY_TIME and INTERVAL_YEAR_MONTH
+
+# At bind: no row is needed
+statement error
+SELECT ym + dt FROM t WHERE false;
+----
+Delta keeps year-month and day-time intervals apart
+
+# A NULL of the other kind is refused like a value; an untyped NULL gives NULL
+statement error
+SELECT ym + NULL::INTERVAL_DAY_TIME FROM t;
+----
+Cannot apply "+" to INTERVAL_YEAR_MONTH and INTERVAL_DAY_TIME
+
+statement error
+SELECT NULL::INTERVAL_YEAR_MONTH - dt FROM t;
+----
+Cannot apply "-" to INTERVAL_YEAR_MONTH and INTERVAL_DAY_TIME
+
+query II
+SELECT ym + NULL, NULL - dt FROM t WHERE id = 1;
+----
+NULL	NULL
+
+# A string takes the kind next to it, and must fit it
+query II
+SELECT ym - '1 month', typeof(ym - '1 month') FROM t WHERE id = 1;
+----
+1 year 1 month	INTERVAL_YEAR_MONTH
+
+query II
+SELECT '1 day' + dt = dt + INTERVAL '1 day', typeof(add('1 hour', dt)) FROM t WHERE id = 1;
+----
+true	INTERVAL_DAY_TIME
+
+statement error
+SELECT ym + '1 day' FROM t WHERE id = 1;
+----
+Cannot cast INTERVAL '1 day' to INTERVAL_YEAR_MONTH: a Delta year-month interval holds whole months only
+
+statement error
+SELECT subtract(dt, '1 month') FROM t WHERE id = 1;
+----
+Cannot cast INTERVAL '1 month' to INTERVAL_DAY_TIME: a Delta day-time interval holds no months
+
+# Casting either side to INTERVAL opts into DuckDB's INTERVAL semantics
+query I
+SELECT ym::INTERVAL + dt::INTERVAL = ym::INTERVAL + dt::INTERVAL FROM t WHERE id = 1;
+----
+true
+
+query I
+SELECT s.n::INTERVAL - s.gap::INTERVAL = INTERVAL '29 days' FROM t WHERE id = 1;
+----
+true
+
+# Plain INTERVAL arithmetic is DuckDB's
+query IIII
+SELECT INTERVAL '1 day' - NULL, INTERVAL '1 day' - '1 hour', '1 month'::INTERVAL + INTERVAL '1 day', add(INTERVAL '1 month', INTERVAL '1 day');
+----
+NULL	1 day -01:00:00	1 month 1 day	1 month 1 day
